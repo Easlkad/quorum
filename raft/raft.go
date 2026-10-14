@@ -110,6 +110,17 @@ type Ready struct {
 	// CommittedEntries are entries to apply to the state machine, in order.
 	// After a restart they start again from index 1.
 	CommittedEntries []Entry
+	// ReadStates are confirmed ReadIndex requests. Each may be served once
+	// the state machine has applied up to its Index.
+	ReadStates []ReadState
+}
+
+// ReadState answers a ReadIndex request. When it was confirmed this node
+// still led and Index was its commit index, so a state machine that has
+// applied at least Index reflects every write completed before the request.
+type ReadState struct {
+	Ctx   uint64
+	Index uint64
 }
 
 // Status is a snapshot of a node's role and log, for inspection only.
@@ -131,6 +142,14 @@ type progress struct {
 	// wait is set while an append is in flight; new entries then wait for
 	// its reply or the next heartbeat instead of being sent again.
 	wait bool
+	// acked is the highest read round the follower has answered.
+	acked uint64
+}
+
+// readReq is a ReadIndex request waiting for a quorum to answer its round.
+type readReq struct {
+	ctx   uint64
+	round uint64
 }
 
 // Node is a single Raft participant. It is not safe for concurrent use.
@@ -150,6 +169,13 @@ type Node struct {
 
 	votes map[ID]bool      // candidate only: responses received this term
 	prs   map[ID]*progress // leader only: every peer but us
+
+	// readRound numbers ReadIndex requests. Every AppendEntries carries the
+	// latest and its answer echoes it back. It never goes back, even across
+	// terms, so an echo of round r answers a message sent after request r.
+	readRound  uint64
+	reads      []readReq // leader only: unconfirmed reads, oldest first
+	readStates []ReadState
 
 	electionTick     int
 	heartbeatTick    int
@@ -249,6 +275,24 @@ func (n *Node) Propose(data []byte) (index, term uint64, err error) {
 	return e.Index, e.Term, nil
 }
 
+// ReadIndex asks the leader to confirm a linearizable read identified by ctx
+// (§6.4 of the Raft dissertation). Once the leader has committed an entry of
+// its own term and a quorum has answered an AppendEntries sent after this
+// call, Ready returns a ReadState with ctx and the commit index. If the node
+// loses leadership first, the request is dropped without an answer.
+func (n *Node) ReadIndex(ctx uint64) error {
+	if n.state != Leader {
+		return ErrNotLeader
+	}
+	n.readRound++
+	n.reads = append(n.reads, readReq{ctx: ctx, round: n.readRound})
+	// Heartbeat now instead of at the next tick: the first round trip that
+	// starts after the request confirms it.
+	n.broadcastAppend()
+	n.releaseReads()
+	return nil
+}
+
 // Step processes a message from a peer. Messages addressed to another node or
 // sent by a non-member are ignored.
 func (n *Node) Step(m Message) {
@@ -314,6 +358,8 @@ func (n *Node) Ready() Ready {
 		rd.CommittedEntries = slices.Clone(n.log[n.applied:n.commit])
 		n.applied = n.commit
 	}
+	rd.ReadStates = n.readStates
+	n.readStates = nil
 	return rd
 }
 
@@ -339,6 +385,7 @@ func (n *Node) reset(term uint64) {
 	n.lead = None
 	n.votes = nil
 	n.prs = nil
+	n.reads = nil
 	n.electionElapsed = 0
 	n.heartbeatElapsed = 0
 	n.electionTimeout = n.electionTick + n.rand.IntN(n.electionTick)
@@ -429,7 +476,7 @@ func (n *Node) handleApp(m Message) {
 
 	// Consistency check: our log must contain the entry before Entries.
 	if m.Index > n.lastIndex() {
-		n.send(Message{Type: MsgAppResp, To: m.From, Index: m.Index, ConflictIndex: n.lastIndex() + 1})
+		n.send(Message{Type: MsgAppResp, To: m.From, Index: m.Index, ConflictIndex: n.lastIndex() + 1, ReadRound: m.ReadRound})
 		return
 	}
 	if t := n.termAt(m.Index); t != m.LogTerm {
@@ -437,7 +484,7 @@ func (n *Node) handleApp(m Message) {
 		for first > 1 && n.termAt(first-1) == t {
 			first--
 		}
-		n.send(Message{Type: MsgAppResp, To: m.From, Index: m.Index, ConflictTerm: t, ConflictIndex: first})
+		n.send(Message{Type: MsgAppResp, To: m.From, Index: m.Index, ConflictTerm: t, ConflictIndex: first, ReadRound: m.ReadRound})
 		return
 	}
 
@@ -465,11 +512,17 @@ func (n *Node) handleApp(m Message) {
 	if c := min(m.Commit, last); c > n.commit {
 		n.commit = c
 	}
-	n.send(Message{Type: MsgAppResp, To: m.From, Index: last, Success: true})
+	n.send(Message{Type: MsgAppResp, To: m.From, Index: last, Success: true, ReadRound: m.ReadRound})
 }
 
 func (n *Node) handleAppResp(m Message) {
 	pr := n.prs[m.From]
+	// Any answer in our term, even a rejection, shows that the follower
+	// still took us for its leader when the message reached it.
+	if m.ReadRound > pr.acked {
+		pr.acked = m.ReadRound
+		n.releaseReads()
+	}
 	if m.Success {
 		pr.wait = false
 		if m.Index > pr.match {
@@ -520,7 +573,33 @@ func (n *Node) maybeCommit() {
 	c := matches[len(matches)-n.quorum()]
 	if c > n.commit && n.termAt(c) == n.term {
 		n.commit = c
+		n.releaseReads()
 	}
+}
+
+// releaseReads turns the reads whose round a quorum has answered into
+// ReadStates. Until the leader commits an entry of its own term its commit
+// index may lag behind writes that earlier leaders completed, so until then
+// every read waits.
+func (n *Node) releaseReads() {
+	if len(n.reads) == 0 || n.termAt(n.commit) != n.term {
+		return
+	}
+	acks := make([]uint64, 0, len(n.peers))
+	for _, p := range n.peers {
+		if p == n.id {
+			acks = append(acks, n.readRound)
+		} else {
+			acks = append(acks, n.prs[p].acked)
+		}
+	}
+	slices.Sort(acks)
+	confirmed := acks[len(acks)-n.quorum()]
+	i := 0
+	for ; i < len(n.reads) && n.reads[i].round <= confirmed; i++ {
+		n.readStates = append(n.readStates, ReadState{Ctx: n.reads[i].ctx, Index: n.commit})
+	}
+	n.reads = n.reads[i:]
 }
 
 // appendEntry appends an entry of the current term to the leader's log.
@@ -549,7 +628,7 @@ func (n *Node) sendAppend(to ID) {
 	if n.maxAppend > 0 {
 		hi = min(hi, prev+uint64(n.maxAppend))
 	}
-	m := Message{Type: MsgApp, To: to, Index: prev, LogTerm: n.termAt(prev), Commit: n.commit}
+	m := Message{Type: MsgApp, To: to, Index: prev, LogTerm: n.termAt(prev), Commit: n.commit, ReadRound: n.readRound}
 	if prev < hi {
 		// A copy: the message may outlive this slice of our log.
 		m.Entries = slices.Clone(n.log[prev:hi])

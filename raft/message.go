@@ -63,6 +63,10 @@ type Message struct {
 	// too short and ConflictIndex is one past its end.
 	ConflictTerm  uint64
 	ConflictIndex uint64
+
+	// MsgApp: the leader's latest ReadIndex round. MsgAppResp: the round of
+	// the MsgApp it answers, accepted or not.
+	ReadRound uint64
 }
 
 func (m Message) String() string {
@@ -80,6 +84,9 @@ func (m Message) String() string {
 		} else {
 			s += fmt.Sprintf(" reject idx=%d hint=%d/t%d", m.Index, m.ConflictIndex, m.ConflictTerm)
 		}
+	}
+	if (m.Type == MsgApp || m.Type == MsgAppResp) && m.ReadRound > 0 {
+		s += fmt.Sprintf(" read=%d", m.ReadRound)
 	}
 	return s
 }

@@ -5,6 +5,10 @@
 // seeded generator, so a seed replays a run step for step. Safety invariants
 // are checked after every event; the first violation, or a panic inside a
 // node, stops the simulation and is returned by Step together with the seed.
+//
+// With Config.Clients set, every node also runs a kv.Server and simulated
+// clients send it requests over the same network, recording a history of
+// operations for a linearizability check.
 package sim
 
 import (
@@ -16,6 +20,8 @@ import (
 	"math/rand/v2"
 	"strings"
 
+	"github.com/Easlkad/quorum/internal/lincheck"
+	"github.com/Easlkad/quorum/kv"
 	"github.com/Easlkad/quorum/raft"
 )
 
@@ -25,6 +31,10 @@ type Network struct {
 	MaxDelay int
 	DropRate float64
 	DupRate  float64
+	// SlowRate is the share of messages that take up to SlowDelay more
+	// steps: long enough, at the defaults, to arrive after an election.
+	SlowRate  float64
+	SlowDelay int
 }
 
 // Config configures a Sim. Zero fields take the defaults noted.
@@ -38,6 +48,13 @@ type Config struct {
 	MaxAppendEntries int
 	Network          Network
 	TraceLen         int // events kept for Trace, 400
+
+	// Clients, when positive, runs that many key-value clients; every node
+	// then serves a kv.Server, and its log may only hold kv commands.
+	Clients       int
+	Keys          int // keys the clients use, 3
+	ClientTimeout int // ticks before a client resends to the next node, 20
+	ClientThink   int // most ticks a client idles between operations, 2
 }
 
 // DefaultNetwork delivers every message once, within one tick.
@@ -68,6 +85,15 @@ func (c *Config) defaults() {
 	if c.TraceLen == 0 {
 		c.TraceLen = 400
 	}
+	if c.Keys == 0 {
+		c.Keys = 3
+	}
+	if c.ClientTimeout == 0 {
+		c.ClientTimeout = 20
+	}
+	if c.ClientThink == 0 {
+		c.ClientThink = 2
+	}
 }
 
 // Sim is a simulated cluster. It is not safe for concurrent use.
@@ -90,15 +116,20 @@ type Sim struct {
 	// entries maps every (index, term) ever persisted to what it stands for.
 	entries map[[2]uint64]entryID
 
-	trace  []Event // ring buffer
-	events int
-	hash   uint64
-	err    error
+	clients []*client
+	stopped bool // clients start no new operations
+	history []lincheck.KVOp
+	opClock int64   // orders history events
+	trace   []Event // ring buffer
+	events  int
+	hash    uint64
+	err     error
 }
 
 type node struct {
 	id      raft.ID
 	r       *raft.Node // nil while crashed
+	kv      *kv.Server // with clients only
 	disk    raft.Restore
 	applied uint64 // last index applied since the node (re)started
 	phase   int
@@ -134,12 +165,18 @@ func New(cfg Config) *Sim {
 		s.nodes = append(s.nodes, n)
 		s.start(n)
 	}
+	for i := range cfg.Clients {
+		s.clients = append(s.clients, &client{id: uint64(i + 1), target: s.peers[i%len(s.peers)]})
+	}
 	return s
 }
 
 func (s *Sim) checkNetwork(nw Network) {
 	if nw.MinDelay < 1 || nw.MaxDelay < nw.MinDelay {
 		panic(fmt.Sprintf("sim: need 1 <= MinDelay <= MaxDelay, got %d..%d", nw.MinDelay, nw.MaxDelay))
+	}
+	if nw.SlowDelay < 0 {
+		panic("sim: negative SlowDelay")
 	}
 }
 
@@ -158,6 +195,9 @@ func (s *Sim) start(n *node) {
 		panic(err)
 	}
 	n.r = r
+	if s.cfg.Clients > 0 {
+		n.kv = kv.NewServer(r)
+	}
 	n.applied = 0
 	n.phase = s.rng.IntN(s.cfg.TickSteps)
 	n.last = r.Status()
@@ -182,13 +222,14 @@ func (s *Sim) Step() error {
 		return s.err
 	}
 	for s.queue.Len() > 0 && s.queue[0].at <= s.now && s.err == nil {
-		s.deliver(heap.Pop(&s.queue).(*envelope).m)
+		s.deliver(heap.Pop(&s.queue).(*envelope))
 	}
 	for _, n := range s.nodes {
 		if n.r != nil && (s.now+n.phase)%s.cfg.TickSteps == 0 && s.err == nil {
 			s.call(n, n.r.Tick)
 		}
 	}
+	s.runClients()
 	s.now++
 	return s.err
 }
@@ -298,8 +339,8 @@ func (s *Sim) Restart(id raft.ID) {
 }
 
 // Partition splits the network: nodes talk only to nodes in the same group.
-// Nodes not listed end up alone. Messages already in flight across the new
-// boundaries are lost.
+// Nodes not listed end up alone. The cut applies to messages sent from now
+// on; those already in flight still arrive, like packets already past it.
 func (s *Sim) Partition(groups ...[]raft.ID) {
 	for i := range s.group {
 		s.group[i] = -1 - i // alone
@@ -387,9 +428,18 @@ func (s *Sim) node(id raft.ID) *node {
 	return s.nodes[id-1]
 }
 
-func (s *Sim) deliver(m raft.Message) {
+func (s *Sim) deliver(e *envelope) {
+	switch {
+	case e.req != nil:
+		s.deliverRequest(e)
+		return
+	case e.rep != nil:
+		s.deliverReply(e)
+		return
+	}
+	m := e.m
 	to := s.node(m.To)
-	if to.r == nil || !s.Connected(m.From, m.To) {
+	if to.r == nil {
 		s.record(Event{Kind: EvLost, Node: m.To, Msg: m})
 		return
 	}
@@ -423,6 +473,14 @@ func (s *Sim) process(n *node) {
 		s.send(m)
 	}
 	s.apply(n, rd.CommittedEntries)
+	if n.kv != nil {
+		if err := n.kv.Apply(rd); err != nil {
+			s.fail("node %d: %v", n.id, err)
+		}
+		for _, rep := range n.kv.Replies() {
+			s.transmit(envelope{rep: &rep, node: n.id})
+		}
+	}
 	s.observe(n)
 }
 
@@ -510,21 +568,34 @@ func sameEntry(a, b raft.Entry) bool {
 	return a.Index == b.Index && a.Term == b.Term && bytes.Equal(a.Data, b.Data)
 }
 
-func (s *Sim) send(m raft.Message) {
-	if s.rng.Float64() < s.net.DropRate {
-		s.record(Event{Kind: EvDrop, Node: m.From, Msg: m})
+func (s *Sim) send(m raft.Message) { s.transmit(envelope{m: m}) }
+
+// transmit puts a message on the network, which may drop or duplicate it. A
+// message between nodes on opposite sides of a partition is lost; clients
+// are never cut off.
+func (s *Sim) transmit(e envelope) {
+	if e.req == nil && e.rep == nil && !s.Connected(e.m.From, e.m.To) {
+		s.record(e.event(EvLost))
 		return
 	}
-	s.enqueue(m)
+	if s.rng.Float64() < s.net.DropRate {
+		s.record(e.event(EvDrop))
+		return
+	}
+	s.enqueue(e)
 	if s.rng.Float64() < s.net.DupRate {
-		s.enqueue(m)
+		s.enqueue(e)
 	}
 }
 
-func (s *Sim) enqueue(m raft.Message) {
+func (s *Sim) enqueue(e envelope) {
 	delay := s.net.MinDelay + s.rng.IntN(s.net.MaxDelay-s.net.MinDelay+1)
+	if s.net.SlowRate > 0 && s.rng.Float64() < s.net.SlowRate {
+		delay += s.rng.IntN(s.net.SlowDelay + 1)
+	}
 	s.seq++
-	heap.Push(&s.queue, &envelope{at: s.now + delay, seq: s.seq, m: m})
+	e.at, e.seq = s.now+delay, s.seq
+	heap.Push(&s.queue, &e)
 }
 
 // observe records role changes and checks the commit rule (a leader commits
@@ -621,6 +692,7 @@ const (
 	EvHeal
 	EvPropose // a leader accepted a client proposal
 	EvFail    // invariant violation or panic
+	EvClient  // a key-value client started, resent or finished an operation
 )
 
 // Event is one entry of the simulation trace.
@@ -635,13 +707,19 @@ type Event struct {
 
 func (e Event) String() string {
 	prefix := fmt.Sprintf("%6d ", e.At)
+	msg := e.Note // client traffic
+	if e.Msg.Type != 0 {
+		msg = e.Msg.String()
+	}
 	switch e.Kind {
 	case EvDeliver:
-		return prefix + "deliver " + e.Msg.String()
+		return prefix + "deliver " + msg
 	case EvDrop:
-		return prefix + "drop    " + e.Msg.String()
+		return prefix + "drop    " + msg
 	case EvLost:
-		return prefix + "lost    " + e.Msg.String()
+		return prefix + "lost    " + msg
+	case EvClient:
+		return prefix + e.Note
 	case EvState:
 		return prefix + fmt.Sprintf("n%d %s t%d vote=%d lead=%d last=%d commit=%d",
 			e.Node, e.Status.State, e.Status.Term, e.Status.Vote, e.Status.Lead, e.Status.LastIndex, e.Status.Commit)
@@ -705,6 +783,25 @@ type envelope struct {
 	at  int
 	seq uint64 // breaks ties so equal delivery times keep send order
 	m   raft.Message
+	// Client traffic instead of m: a request to node, or a reply from it.
+	req  *kv.Request
+	rep  *kv.Reply
+	node raft.ID
+}
+
+// event describes the envelope for the trace.
+func (e *envelope) event(kind EventKind) Event {
+	switch {
+	case e.req != nil:
+		return Event{Kind: kind, Node: e.node, Note: fmt.Sprintf("c%d→n%d %s", e.req.Client, e.node, e.req)}
+	case e.rep != nil:
+		return Event{Kind: kind, Node: e.node, Note: fmt.Sprintf("n%d→c%d %s", e.node, e.rep.Client, e.rep)}
+	}
+	node := e.m.To
+	if kind == EvDrop {
+		node = e.m.From
+	}
+	return Event{Kind: kind, Node: node, Msg: e.m}
 }
 
 type msgQueue []*envelope

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Easlkad/quorum/internal/sim"
+	"github.com/Easlkad/quorum/internal/simtest"
 	"github.com/Easlkad/quorum/raft"
 )
 
@@ -16,9 +17,9 @@ import (
 func waitConverged(t *testing.T, s *sim.Sim, ticks int) {
 	t.Helper()
 	ok, err := s.RunUntil(ticks, s.Converged)
-	check(t, s, err)
+	simtest.Check(t, s, err)
 	if !ok {
-		fatal(t, s, "cluster did not converge within %d ticks", ticks)
+		simtest.Fatal(t, s, "cluster did not converge within %d ticks", ticks)
 	}
 }
 
@@ -34,9 +35,9 @@ func waitCommitted(t *testing.T, s *sim.Sim, ticks int, want []string) {
 		}
 		return true
 	})
-	check(t, s, err)
+	simtest.Check(t, s, err)
 	if !ok {
-		fatal(t, s, "%v not committed within %d ticks; committed %v", want, ticks, committedValues(s))
+		simtest.Fatal(t, s, "%v not committed within %d ticks; committed %v", want, ticks, committedValues(s))
 	}
 }
 
@@ -44,7 +45,7 @@ func waitCommitted(t *testing.T, s *sim.Sim, ticks int, want []string) {
 func propose(t *testing.T, s *sim.Sim, l raft.ID, data string) {
 	t.Helper()
 	if _, _, err := s.Propose(l, []byte(data)); err != nil {
-		fatal(t, s, "propose %q to %d: %v", data, l, err)
+		simtest.Fatal(t, s, "propose %q to %d: %v", data, l, err)
 	}
 }
 
@@ -72,20 +73,20 @@ func values(prefix string, n int) []string {
 func wantCommitted(t *testing.T, s *sim.Sim, want []string) {
 	t.Helper()
 	if got := committedValues(s); !slices.Equal(got, want) {
-		fatal(t, s, "committed %v, want %v", got, want)
+		simtest.Fatal(t, s, "committed %v, want %v", got, want)
 	}
 }
 
 func TestReplication(t *testing.T) {
 	for _, n := range sizes() {
-		for _, seed := range seeds(t, 200) {
+		for _, seed := range simtest.Seeds(t, 200) {
 			s := sim.New(sim.Config{Seed: seed, Nodes: n})
-			l := waitAgreed(t, s, 100)
+			l := simtest.WaitAgreed(t, s, 100)
 			want := values("v", 30)
 			for i, v := range want {
 				propose(t, s, l, v)
 				if i%3 == 2 { // some in bursts, some spread out
-					check(t, s, s.RunTicks(1))
+					simtest.Check(t, s, s.RunTicks(1))
 				}
 			}
 			waitConverged(t, s, 200)
@@ -96,9 +97,9 @@ func TestReplication(t *testing.T) {
 
 func TestFollowerCatchesUp(t *testing.T) {
 	for _, n := range sizes() {
-		for _, seed := range seeds(t, 200) {
+		for _, seed := range simtest.Seeds(t, 200) {
 			s := sim.New(sim.Config{Seed: seed, Nodes: n})
-			l := waitAgreed(t, s, 100)
+			l := simtest.WaitAgreed(t, s, 100)
 			// Take down as many followers as the quorum can spare.
 			var down []raft.ID
 			for _, id := range s.IDs() {
@@ -110,7 +111,7 @@ func TestFollowerCatchesUp(t *testing.T) {
 			want := values("v", 40)
 			for _, v := range want {
 				propose(t, s, l, v)
-				check(t, s, s.RunTicks(1))
+				simtest.Check(t, s, s.RunTicks(1))
 			}
 			waitCommitted(t, s, 100, want)
 			// They come back far behind and catch up in batches.
@@ -125,9 +126,9 @@ func TestFollowerCatchesUp(t *testing.T) {
 
 func TestLeaderCrashKeepsCommitted(t *testing.T) {
 	for _, n := range sizes() {
-		for _, seed := range seeds(t, 200) {
+		for _, seed := range simtest.Seeds(t, 200) {
 			s := sim.New(sim.Config{Seed: seed, Nodes: n})
-			old := waitAgreed(t, s, 100)
+			old := simtest.WaitAgreed(t, s, 100)
 			before, after := values("a", 10), values("b", 10)
 			for _, v := range before {
 				propose(t, s, old, v)
@@ -135,7 +136,7 @@ func TestLeaderCrashKeepsCommitted(t *testing.T) {
 			waitCommitted(t, s, 100, before)
 
 			s.Crash(old)
-			l := waitAgreed(t, s, 200)
+			l := simtest.WaitAgreed(t, s, 200)
 			for _, v := range after {
 				propose(t, s, l, v)
 			}
@@ -148,9 +149,9 @@ func TestLeaderCrashKeepsCommitted(t *testing.T) {
 
 func TestPartitionedLeaderLosesUncommitted(t *testing.T) {
 	for _, n := range sizes() {
-		for _, seed := range seeds(t, 200) {
+		for _, seed := range simtest.Seeds(t, 200) {
 			s := sim.New(sim.Config{Seed: seed, Nodes: n})
-			old := waitAgreed(t, s, 100)
+			old := simtest.WaitAgreed(t, s, 100)
 			kept := values("kept", 5)
 			for _, v := range kept[:2] {
 				propose(t, s, old, v)
@@ -175,7 +176,7 @@ func TestPartitionedLeaderLosesUncommitted(t *testing.T) {
 			for _, v := range values("lost", 5) {
 				propose(t, s, old, v)
 			}
-			l := waitStable(t, s, 200)
+			l := simtest.WaitStable(t, s, 200)
 			for _, v := range kept[2:] {
 				propose(t, s, l, v)
 			}
@@ -187,7 +188,7 @@ func TestPartitionedLeaderLosesUncommitted(t *testing.T) {
 			wantCommitted(t, s, kept)
 			for _, e := range s.Log(old) {
 				if strings.HasPrefix(string(e.Data), "lost") {
-					fatal(t, s, "old leader %d still holds %q", old, e.Data)
+					simtest.Fatal(t, s, "old leader %d still holds %q", old, e.Data)
 				}
 			}
 		}
@@ -200,7 +201,7 @@ func TestPartitionedLeaderLosesUncommitted(t *testing.T) {
 // message lets an old-term entry be acknowledged without the new leader's
 // no-op, which is exactly when counting replicas of it would be wrong.
 func TestFigure8(t *testing.T) {
-	for _, seed := range seeds(t, 200) {
+	for _, seed := range simtest.Seeds(t, 200) {
 		s := sim.New(sim.Config{Seed: seed, Nodes: 5, MaxAppendEntries: 1,
 			Network: sim.Network{MinDelay: 1, MaxDelay: 15, DropRate: 0.02}})
 		r := rand.New(rand.NewPCG(seed, 8))
@@ -217,7 +218,7 @@ func TestFigure8(t *testing.T) {
 				steps = 1 + r.IntN(300)
 			}
 			for range steps {
-				check(t, s, s.Step())
+				simtest.Check(t, s, s.Step())
 			}
 			if l, ok := s.StableLeader(); ok && r.IntN(2) == 0 {
 				s.Crash(l)
@@ -241,14 +242,14 @@ func TestFigure8(t *testing.T) {
 		for _, id := range ids {
 			s.Restart(id)
 		}
-		waitAgreed(t, s, 300)
+		simtest.WaitAgreed(t, s, 300)
 		waitConverged(t, s, 300)
 	}
 }
 
 func TestReplicationChaos(t *testing.T) {
 	for _, n := range sizes() {
-		for _, seed := range seeds(t, 300) {
+		for _, seed := range simtest.Seeds(t, 300) {
 			s := chaos(t, seed, n, 1000, 0.2)
 			waitConverged(t, s, 300)
 			// Every proposal is unique, so none may commit twice.
@@ -256,7 +257,7 @@ func TestReplicationChaos(t *testing.T) {
 			seen := map[string]bool{}
 			for _, v := range got {
 				if seen[v] {
-					fatal(t, s, "%q committed twice", v)
+					simtest.Fatal(t, s, "%q committed twice", v)
 				}
 				seen[v] = true
 			}
@@ -265,7 +266,7 @@ func TestReplicationChaos(t *testing.T) {
 			propose(t, s, l, "final")
 			waitConverged(t, s, 100)
 			if c := committedValues(s); len(c) == 0 || c[len(c)-1] != "final" {
-				fatal(t, s, "final proposal not committed last: %v", c[max(0, len(c)-3):])
+				simtest.Fatal(t, s, "final proposal not committed last: %v", c[max(0, len(c)-3):])
 			}
 		}
 	}

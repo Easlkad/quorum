@@ -4,23 +4,29 @@ A Raft key-value store written from the paper (Ongaro & Ousterhout, *In Search
 of an Understandable Consensus Algorithm*), without a Raft library, and tested
 with a deterministic simulation.
 
-**Status:** leader election, log replication and crash recovery from a
-persisted log. The KV state machine, snapshots and the network transport come
-next.
+**Status:** leader election, log replication, crash recovery from a persisted
+log, and a key-value store with exactly-once writes and linearizable reads,
+checked for linearizability under faults. Snapshots and the network transport
+come next.
 
 ## Layout
 
 - `raft/` — the consensus core. A `Node` is a pure state machine: `Tick()`
   advances its logical clock, `Step(msg)` feeds it a message, `Propose(data)`
-  appends a client command on the leader, and `Ready()` returns what to do
-  next, in order: the term/vote and log entries to persist, the messages to
-  send, and the committed entries to apply. A restarted node is rebuilt from
-  its persisted term, vote and log. No goroutines, clocks or sockets, so the
-  same code runs in the simulator and behind a real transport.
+  appends a client command on the leader, `ReadIndex(ctx)` asks it to confirm
+  a read, and `Ready()` returns what to do next, in order: the term/vote and
+  log entries to persist, the messages to send, the committed entries to
+  apply and the confirmed reads. A restarted node is rebuilt from its
+  persisted term, vote and log. No goroutines, clocks or sockets, so the same
+  code runs in the simulator and behind a real transport.
+- `kv/` — the key-value store on top: a `Store` state machine (`GET`, `PUT`,
+  `DELETE`) and a `Server` that turns client requests into proposals and
+  reads, and settles them as the node's `Ready` comes back.
 - `internal/sim/` — a simulated cluster: a seeded random source drives election
-  timeouts, message delays, drops, duplicates and tick phases; tests inject
-  crashes, restarts, partitions and client proposals. After every event it
-  checks:
+  timeouts, message delays (with a tail of very slow messages), drops,
+  duplicates and tick phases; tests inject crashes, restarts and partitions.
+  Optional key-value clients send requests over the same network and record
+  a history of every operation. After every event it checks:
   - at most one leader per term, each with a quorum of *persisted* votes,
   - no node votes for two candidates in one term, even across restarts,
   - a node's persisted term never goes back,
@@ -32,6 +38,10 @@ next.
   - leader completeness: a new leader already holds every applied entry,
   - state machine safety: nodes apply persisted entries in order, and no two
     nodes ever apply different entries at the same index.
+- `internal/lincheck/` — a linearizability checker (Wing & Gong search with
+  Lowe's memoization, as in Porcupine), checking a key-value history one key
+  at a time. It is tested against a brute-force search over 20,000 random
+  small histories.
 
 A node panic inside the simulation is reported like an invariant violation,
 with the seed and trace.
@@ -47,15 +57,33 @@ with the seed and trace.
 - Replication is stop-and-wait per follower, in batches of at most
   `MaxAppendEntries`; heartbeats resend whatever is still unacknowledged.
 
+## Key-value store in brief
+
+- **Writes** go through the log. The leader proposes the command and answers
+  when the entry at that index is applied. If the entry there has another
+  term, another leader's entry replaced it, and the client is told to retry.
+- **Exactly once:** a client numbers its operations and resends one under the
+  same number until it gets an answer. The state machine keeps each client's
+  latest write and its result (§6.3 of the Raft dissertation), so a write
+  that lands in the log twice takes effect once and both copies get the
+  first answer.
+- **Reads** skip the log with ReadIndex (§6.4). The leader waits until it has
+  committed an entry of its own term, then needs a quorum to answer an
+  AppendEntries sent *after* the read came in. Every AppendEntries carries a
+  read round and the answers echo it, so an answer to an older message
+  confirms nothing. A deposed leader that still thinks it leads can't get
+  that quorum, so it never serves a stale read.
+
 ## Tests
 
 ```sh
 go test ./...                                  # all scenarios, 100–300 seeds each
-QUORUM_SEEDS=3000 go test -run Chaos ./raft/   # more seeds
+QUORUM_SEEDS=1000 go test ./kv/ ./raft/        # more seeds
 QUORUM_SEED=94 go test -run Chaos -v ./raft/   # replay one seed
 ```
 
-A failure prints the seed and the last few hundred events of the run.
+A failure prints the seed and the last few hundred events of the run, and
+for a linearizability violation the history of the offending key.
 Scenarios, on 3- and 5-node clusters:
 
 - **election:** the initial leader stays stable, a crashed leader is replaced
@@ -71,7 +99,15 @@ Scenarios, on 3- and 5-node clusters:
 - **chaos:** a random schedule of crashes, restarts, partitions and a lossy,
   duplicating, reordering network, with client proposals throughout; once
   healed, every log must converge and a new proposal must commit.
+- **key-value:** five clients on three keys, with a fault-free network, a
+  leader repeatedly cut off from the cluster but not from clients, slow and
+  lossy networks, heavy duplication, and the chaos schedule. At the end every
+  operation must finish, the history must be linearizable and every replica
+  must hold the same data.
 
-Deliberately broken versions of the core (commit rule, quorum size,
-consistency check, truncation, election restriction, restore, no-op, hint
-handling and others) were each caught by the tests.
+Deliberately broken versions of the core and the store were each caught by
+the tests: commit rule, quorum size, consistency check, truncation, election
+restriction, restore, no-op and hint handling, and on the read and write
+path reads without ReadIndex, reads without a quorum or before the term's
+first commit, reads confirmed by stale answers, no duplicate detection and
+writes answered without checking their term.
