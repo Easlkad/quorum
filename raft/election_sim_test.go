@@ -1,6 +1,7 @@
 package raft_test
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"slices"
@@ -209,8 +210,9 @@ func TestNoLeaderWithoutQuorum(t *testing.T) {
 
 // chaos runs a random schedule of crashes, restarts, partitions and network
 // changes, all derived from the seed, while the simulator checks safety after
-// every event. Afterwards it heals everything and requires a leader.
-func chaos(t *testing.T, seed uint64, n, ticks int) *sim.Sim {
+// every event. With proposeRate > 0 it also sends client proposals to whoever
+// believes it leads. Afterwards it heals everything and requires a leader.
+func chaos(t *testing.T, seed uint64, n, ticks int, proposeRate float64) *sim.Sim {
 	t.Helper()
 	s := sim.New(sim.Config{Seed: seed, Nodes: n, Network: sim.Network{MinDelay: 1, MaxDelay: 15, DropRate: 0.05, DupRate: 0.02}})
 	r := rand.New(rand.NewPCG(seed, 7))
@@ -229,6 +231,13 @@ func chaos(t *testing.T, seed uint64, n, ticks int) *sim.Sim {
 	}
 	for range ticks {
 		check(t, s, s.RunTicks(1))
+		if proposeRate > 0 && r.Float64() < proposeRate {
+			for _, id := range ids {
+				if st, alive := s.Status(id); alive && st.State == raft.Leader {
+					s.Propose(id, []byte(fmt.Sprintf("n%d@%d", id, s.Now())))
+				}
+			}
+		}
 		if r.Float64() >= 0.03 {
 			continue
 		}
@@ -271,15 +280,15 @@ func chaos(t *testing.T, seed uint64, n, ticks int) *sim.Sim {
 func TestElectionChaos(t *testing.T) {
 	for _, n := range sizes() {
 		for _, seed := range seeds(t, 300) {
-			chaos(t, seed, n, 1000)
+			chaos(t, seed, n, 1000, 0)
 		}
 	}
 }
 
 func TestSimulationIsDeterministic(t *testing.T) {
-	a := chaos(t, 42, 5, 500).Fingerprint()
-	b := chaos(t, 42, 5, 500).Fingerprint()
-	c := chaos(t, 43, 5, 500).Fingerprint()
+	a := chaos(t, 42, 5, 500, 0.2).Fingerprint()
+	b := chaos(t, 42, 5, 500, 0.2).Fingerprint()
+	c := chaos(t, 43, 5, 500, 0.2).Fingerprint()
 	if a != b {
 		t.Fatalf("same seed, different runs: %x vs %x", a, b)
 	}

@@ -3,11 +3,12 @@
 // Everything that varies between runs — election timeouts, message delays,
 // drops, duplicates, the phase at which each node ticks — is drawn from one
 // seeded generator, so a seed replays a run step for step. Safety invariants
-// are checked after every event; the first violation stops the simulation and
-// is returned by Step together with the seed.
+// are checked after every event; the first violation, or a panic inside a
+// node, stops the simulation and is returned by Step together with the seed.
 package sim
 
 import (
+	"bytes"
 	"container/heap"
 	"encoding/binary"
 	"fmt"
@@ -33,8 +34,10 @@ type Config struct {
 	ElectionTick  int // 10
 	HeartbeatTick int // 2
 	TickSteps     int // steps per tick, 10
-	Network       Network
-	TraceLen      int // events kept for Trace, 400
+	// MaxAppendEntries is passed to every node: 8, or negative for no limit.
+	MaxAppendEntries int
+	Network          Network
+	TraceLen         int // events kept for Trace, 400
 }
 
 // DefaultNetwork delivers every message once, within one tick.
@@ -52,6 +55,12 @@ func (c *Config) defaults() {
 	}
 	if c.TickSteps == 0 {
 		c.TickSteps = 10
+	}
+	switch {
+	case c.MaxAppendEntries == 0:
+		c.MaxAppendEntries = 8
+	case c.MaxAppendEntries < 0:
+		c.MaxAppendEntries = 0
 	}
 	if c.Network == (Network{}) {
 		c.Network = DefaultNetwork
@@ -76,6 +85,10 @@ type Sim struct {
 
 	leaders map[uint64]raft.ID             // term → the node that led it
 	votes   map[uint64]map[raft.ID]raft.ID // term → voter → persisted vote
+	// committed holds every entry some node has applied, entry i at i-1.
+	committed []raft.Entry
+	// entries maps every (index, term) ever persisted to what it stands for.
+	entries map[[2]uint64]entryID
 
 	trace  []Event // ring buffer
 	events int
@@ -84,11 +97,19 @@ type Sim struct {
 }
 
 type node struct {
-	id    raft.ID
-	r     *raft.Node // nil while crashed
-	disk  raft.HardState
-	phase int
-	last  raft.Status
+	id      raft.ID
+	r       *raft.Node // nil while crashed
+	disk    raft.Restore
+	applied uint64 // last index applied since the node (re)started
+	phase   int
+	last    raft.Status
+}
+
+// entryID is what the Log Matching Property pins down for an (index, term):
+// the entry's data and the term of the entry before it.
+type entryID struct {
+	prevTerm uint64
+	data     string
 }
 
 // New builds a cluster of cfg.Nodes followers with IDs 1..Nodes.
@@ -101,6 +122,7 @@ func New(cfg Config) *Sim {
 		group:   make([]int, cfg.Nodes),
 		leaders: map[uint64]raft.ID{},
 		votes:   map[uint64]map[raft.ID]raft.ID{},
+		entries: map[[2]uint64]entryID{},
 		trace:   make([]Event, cfg.TraceLen),
 	}
 	s.checkNetwork(s.net)
@@ -124,17 +146,19 @@ func (s *Sim) checkNetwork(nw Network) {
 // start boots n from its disk with a fresh random source and tick phase.
 func (s *Sim) start(n *node) {
 	r, err := raft.New(raft.Config{
-		ID:            n.id,
-		Peers:         s.peers,
-		ElectionTick:  s.cfg.ElectionTick,
-		HeartbeatTick: s.cfg.HeartbeatTick,
-		Rand:          rand.New(rand.NewPCG(s.rng.Uint64(), s.rng.Uint64())),
-		HardState:     n.disk,
+		ID:               n.id,
+		Peers:            s.peers,
+		ElectionTick:     s.cfg.ElectionTick,
+		HeartbeatTick:    s.cfg.HeartbeatTick,
+		MaxAppendEntries: s.cfg.MaxAppendEntries,
+		Rand:             rand.New(rand.NewPCG(s.rng.Uint64(), s.rng.Uint64())),
+		Restore:          n.disk,
 	})
 	if err != nil {
 		panic(err)
 	}
 	n.r = r
+	n.applied = 0
 	n.phase = s.rng.IntN(s.cfg.TickSteps)
 	n.last = r.Status()
 }
@@ -162,8 +186,7 @@ func (s *Sim) Step() error {
 	}
 	for _, n := range s.nodes {
 		if n.r != nil && (s.now+n.phase)%s.cfg.TickSteps == 0 && s.err == nil {
-			n.r.Tick()
-			s.process(n)
+			s.call(n, n.r.Tick)
 		}
 	}
 	s.now++
@@ -204,6 +227,53 @@ func (s *Sim) Status(id raft.ID) (raft.Status, bool) {
 
 // Alive reports whether a node is running.
 func (s *Sim) Alive(id raft.ID) bool { return s.node(id).r != nil }
+
+// Propose hands data to a running node as a client request and returns where
+// the entry landed; see raft.Node.Propose.
+func (s *Sim) Propose(id raft.ID, data []byte) (index, term uint64, err error) {
+	n := s.node(id)
+	switch {
+	case s.err != nil:
+		return 0, 0, s.err
+	case n.r == nil:
+		return 0, 0, fmt.Errorf("sim: node %d is down", id)
+	}
+	s.call(n, func() {
+		index, term, err = n.r.Propose(bytes.Clone(data))
+		if err == nil {
+			s.record(Event{Kind: EvPropose, Node: id, Note: fmt.Sprintf("%d/t%d %q", index, term, data)})
+		}
+	})
+	return index, term, err
+}
+
+// Log returns a node's persisted log.
+func (s *Sim) Log(id raft.ID) []raft.Entry {
+	return append([]raft.Entry(nil), s.node(id).disk.Entries...)
+}
+
+// Applied returns the last index a node has applied since it (re)started.
+func (s *Sim) Applied(id raft.ID) uint64 { return s.node(id).applied }
+
+// Committed returns, in log order, every entry that some node has applied.
+func (s *Sim) Committed() []raft.Entry { return append([]raft.Entry(nil), s.committed...) }
+
+// Converged reports whether every node is running, all logs are identical
+// and every node has applied its whole log.
+func (s *Sim) Converged() bool {
+	want := s.nodes[0].disk.Entries
+	for _, n := range s.nodes {
+		log := n.disk.Entries
+		if n.r == nil || len(log) != len(want) || n.applied != uint64(len(log)) {
+			return false
+		}
+		// Equal last entries mean equal logs, by Log Matching (checked).
+		if len(log) > 0 && !sameEntry(log[len(log)-1], want[len(want)-1]) {
+			return false
+		}
+	}
+	return true
+}
 
 // Crash stops a node. Its volatile state is lost; its disk is kept, and
 // messages it already sent stay in flight. Crashing a crashed node is a no-op.
@@ -324,26 +394,41 @@ func (s *Sim) deliver(m raft.Message) {
 		return
 	}
 	s.record(Event{Kind: EvDeliver, Node: m.To, Msg: m})
-	to.r.Step(m)
-	s.process(to)
+	s.call(to, func() { to.r.Step(m) })
 }
 
-// process persists and sends a node's Ready, in that order, then checks the
-// invariants against its new status.
+// call runs f against a node and then processes its Ready. A panic inside
+// the node becomes a violation, so it is reported with seed and trace.
+func (s *Sim) call(n *node, f func()) {
+	defer func() {
+		if p := recover(); p != nil {
+			s.fail("node %d panicked: %v", n.id, p)
+		}
+	}()
+	f()
+	s.process(n)
+}
+
+// process persists, sends and applies a node's Ready, in that order, then
+// checks the invariants against its new status.
 func (s *Sim) process(n *node) {
 	rd := n.r.Ready()
 	if rd.HardState != nil {
 		s.persist(n, *rd.HardState)
 	}
+	if len(rd.Entries) > 0 {
+		s.persistEntries(n, rd.Entries)
+	}
 	for _, m := range rd.Messages {
 		s.send(m)
 	}
+	s.apply(n, rd.CommittedEntries)
 	s.observe(n)
 }
 
 func (s *Sim) persist(n *node, hs raft.HardState) {
-	if hs.Term < n.disk.Term {
-		s.fail("node %d persisted term %d after term %d", n.id, hs.Term, n.disk.Term)
+	if hs.Term < n.disk.HardState.Term {
+		s.fail("node %d persisted term %d after term %d", n.id, hs.Term, n.disk.HardState.Term)
 	}
 	if hs.Vote != raft.None {
 		byVoter := s.votes[hs.Term]
@@ -356,7 +441,73 @@ func (s *Sim) persist(n *node, hs raft.HardState) {
 		}
 		byVoter[n.id] = hs.Vote
 	}
-	n.disk = hs
+	n.disk.HardState = hs
+}
+
+// persistEntries writes ents to n's log, replacing whatever was stored from
+// the first one on. It checks that a leader only appends to its log, that no
+// applied entry is ever overwritten, and the Log Matching Property: an
+// (index, term) always stands for the same data after the same term, so by
+// induction two logs that share an entry share everything before it.
+func (s *Sim) persistEntries(n *node, ents []raft.Entry) {
+	log := n.disk.Entries
+	first := ents[0].Index
+	if first < 1 || first > uint64(len(log))+1 {
+		s.fail("node %d persisted entries from %d onto a log of %d", n.id, first, len(log))
+		return
+	}
+	for _, old := range log[first-1:] {
+		if st := n.r.Status(); st.State == raft.Leader {
+			s.fail("leader %d overwrote its entry %d/t%d in term %d", n.id, old.Index, old.Term, st.Term)
+		}
+		if old.Index <= uint64(len(s.committed)) && sameEntry(old, s.committed[old.Index-1]) {
+			s.fail("node %d overwrote committed entry %d/t%d", n.id, old.Index, old.Term)
+		}
+	}
+	log = append(log[:first-1:first-1], ents...)
+	n.disk.Entries = log
+	for i, e := range ents {
+		if e.Index != first+uint64(i) {
+			s.fail("node %d persisted entry %d at index %d", n.id, e.Index, first+uint64(i))
+			return
+		}
+		id := entryID{data: string(e.Data)}
+		if e.Index > 1 {
+			id.prevTerm = log[e.Index-2].Term
+		}
+		key := [2]uint64{e.Index, e.Term}
+		if prev, ok := s.entries[key]; !ok {
+			s.entries[key] = id
+		} else if prev != id {
+			s.fail("log matching: node %d has %d/t%d = %q after t%d, another node %q after t%d",
+				n.id, e.Index, e.Term, id.data, id.prevTerm, prev.data, prev.prevTerm)
+		}
+	}
+}
+
+// apply checks state machine safety: a node applies persisted entries in
+// index order, and no two nodes ever apply different entries at one index.
+func (s *Sim) apply(n *node, ents []raft.Entry) {
+	for _, e := range ents {
+		switch {
+		case e.Index != n.applied+1:
+			s.fail("node %d applied %d after %d", n.id, e.Index, n.applied)
+		case e.Index > uint64(len(n.disk.Entries)) || !sameEntry(e, n.disk.Entries[e.Index-1]):
+			s.fail("node %d applied %d/t%d without persisting it", n.id, e.Index, e.Term)
+		case e.Index <= uint64(len(s.committed)):
+			if c := s.committed[e.Index-1]; !sameEntry(e, c) {
+				s.fail("state machine safety: node %d applied %d/t%d %q, another node %d/t%d %q",
+					n.id, e.Index, e.Term, e.Data, c.Index, c.Term, c.Data)
+			}
+		default:
+			s.committed = append(s.committed, e)
+		}
+		n.applied = e.Index
+	}
+}
+
+func sameEntry(a, b raft.Entry) bool {
+	return a.Index == b.Index && a.Term == b.Term && bytes.Equal(a.Data, b.Data)
 }
 
 func (s *Sim) send(m raft.Message) {
@@ -376,14 +527,19 @@ func (s *Sim) enqueue(m raft.Message) {
 	heap.Push(&s.queue, &envelope{at: s.now + delay, seq: s.seq, m: m})
 }
 
-// observe records state transitions and checks election safety: at most one
-// leader per term, and only with a quorum of persisted votes behind it.
+// observe records role changes and checks the commit rule (a leader commits
+// only what a quorum has persisted), election safety (at most one leader per
+// term, and only with a quorum of persisted votes behind it) and leader
+// completeness (a new leader holds every committed entry).
 func (s *Sim) observe(n *node) {
-	st := n.r.Status()
-	if st == n.last {
+	st, prev := n.r.Status(), n.last
+	n.last = st
+	if st.State == raft.Leader && st.Commit > prev.Commit {
+		s.checkCommit(n, st.Commit)
+	}
+	if st.State == prev.State && st.Term == prev.Term && st.Vote == prev.Vote && st.Lead == prev.Lead {
 		return
 	}
-	n.last = st
 	s.record(Event{Kind: EvState, Node: n.id, Status: st})
 	if st.State != raft.Leader {
 		return
@@ -403,6 +559,28 @@ func (s *Sim) observe(n *node) {
 	}
 	if votes < len(s.nodes)/2+1 {
 		s.fail("node %d leads term %d with only %d persisted votes", n.id, st.Term, votes)
+	}
+	log := n.disk.Entries
+	for _, c := range s.committed {
+		if c.Index > uint64(len(log)) || !sameEntry(c, log[c.Index-1]) {
+			s.fail("leader completeness: node %d leads term %d without committed entry %d/t%d", n.id, st.Term, c.Index, c.Term)
+			return
+		}
+	}
+}
+
+// checkCommit verifies that the leader's entry at index c, and with it by Log
+// Matching everything before it, is on the disks of a quorum.
+func (s *Sim) checkCommit(l *node, c uint64) {
+	e := l.disk.Entries[c-1]
+	copies := 0
+	for _, n := range s.nodes {
+		if c <= uint64(len(n.disk.Entries)) && sameEntry(n.disk.Entries[c-1], e) {
+			copies++
+		}
+	}
+	if copies < len(s.nodes)/2+1 {
+		s.fail("leader %d committed %d/t%d with only %d persisted copies", l.id, e.Index, e.Term, copies)
 	}
 }
 
@@ -441,7 +619,8 @@ const (
 	EvRestart
 	EvPartition
 	EvHeal
-	EvFail // invariant violation
+	EvPropose // a leader accepted a client proposal
+	EvFail    // invariant violation or panic
 )
 
 // Event is one entry of the simulation trace.
@@ -464,15 +643,18 @@ func (e Event) String() string {
 	case EvLost:
 		return prefix + "lost    " + e.Msg.String()
 	case EvState:
-		return prefix + fmt.Sprintf("n%d %s t%d vote=%d lead=%d", e.Node, e.Status.State, e.Status.Term, e.Status.Vote, e.Status.Lead)
+		return prefix + fmt.Sprintf("n%d %s t%d vote=%d lead=%d last=%d commit=%d",
+			e.Node, e.Status.State, e.Status.Term, e.Status.Vote, e.Status.Lead, e.Status.LastIndex, e.Status.Commit)
 	case EvCrash:
 		return prefix + fmt.Sprintf("n%d crash", e.Node)
 	case EvRestart:
-		return prefix + fmt.Sprintf("n%d restart t%d vote=%d", e.Node, e.Status.Term, e.Status.Vote)
+		return prefix + fmt.Sprintf("n%d restart t%d vote=%d last=%d", e.Node, e.Status.Term, e.Status.Vote, e.Status.LastIndex)
 	case EvPartition:
 		return prefix + "partition " + e.Note
 	case EvHeal:
 		return prefix + "heal"
+	case EvPropose:
+		return prefix + fmt.Sprintf("n%d propose %s", e.Node, e.Note)
 	case EvFail:
 		return prefix + "FAIL " + e.Note
 	}
@@ -488,13 +670,15 @@ func (s *Sim) record(e Event) {
 
 // mix folds an event into the run's fingerprint.
 func (s *Sim) mix(e Event) {
-	var b [64]byte
+	var b [80]byte
 	p := binary.LittleEndian.AppendUint64(b[:0], s.hash)
 	p = binary.LittleEndian.AppendUint64(p, uint64(e.At))
 	p = append(p, byte(e.Kind), byte(e.Msg.Type), byte(e.Status.State))
 	p = binary.LittleEndian.AppendUint64(p, uint64(e.Node)<<32|uint64(e.Msg.From)<<16|uint64(e.Msg.To))
 	p = binary.LittleEndian.AppendUint64(p, e.Msg.Term^e.Status.Term<<32)
 	p = binary.LittleEndian.AppendUint64(p, uint64(e.Status.Vote)<<32|uint64(e.Status.Lead))
+	p = binary.LittleEndian.AppendUint64(p, e.Msg.Index^e.Msg.Commit<<24^uint64(len(e.Msg.Entries))<<48)
+	p = binary.LittleEndian.AppendUint64(p, e.Status.LastIndex^e.Status.Commit<<32)
 	h := fnv.New64a()
 	h.Write(p)
 	h.Write([]byte(e.Note))

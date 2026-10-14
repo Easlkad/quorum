@@ -13,7 +13,7 @@ func newTestNode(t *testing.T, id ID, peers []ID, hs HardState) *Node {
 		ElectionTick:  10,
 		HeartbeatTick: 2,
 		Rand:          rand.New(rand.NewPCG(uint64(id), 1)),
-		HardState:     hs,
+		Restore:       Restore{HardState: hs},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +47,7 @@ func TestNewValidates(t *testing.T) {
 		"no heartbeat":    func(c *Config) { c.HeartbeatTick = 0 },
 		"heartbeat >= et": func(c *Config) { c.HeartbeatTick = 10 },
 		"no rand":         func(c *Config) { c.Rand = nil },
-		"vote not a peer": func(c *Config) { c.HardState = HardState{Term: 1, Vote: 9} },
+		"vote not a peer": func(c *Config) { c.Restore.HardState = HardState{Term: 1, Vote: 9} },
 	} {
 		c := ok
 		c.Peers = append([]ID(nil), ok.Peers...)

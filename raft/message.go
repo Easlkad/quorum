@@ -44,10 +44,25 @@ type Message struct {
 	LastLogIndex uint64
 	LastLogTerm  uint64
 
+	// MsgApp: the position just before Entries (prevLogIndex, prevLogTerm),
+	// the entries themselves and the leader's commit index.
+	// MsgAppResp: on success the last index known to match the leader's
+	// log, on rejection the Index of the rejected MsgApp.
+	Index   uint64
+	LogTerm uint64
+	Entries []Entry
+	Commit  uint64
+
 	// MsgVoteResp: whether the vote was granted.
 	Granted bool
 	// MsgAppResp: whether the entries were accepted.
 	Success bool
+	// MsgAppResp, on rejection: where the leader should look next. With
+	// ConflictTerm set, the follower has that term at Index and
+	// ConflictIndex is its first entry of that term; otherwise its log is
+	// too short and ConflictIndex is one past its end.
+	ConflictTerm  uint64
+	ConflictIndex uint64
 }
 
 func (m Message) String() string {
@@ -57,8 +72,14 @@ func (m Message) String() string {
 		s += fmt.Sprintf(" last=%d/t%d", m.LastLogIndex, m.LastLogTerm)
 	case MsgVoteResp:
 		s += fmt.Sprintf(" granted=%t", m.Granted)
+	case MsgApp:
+		s += fmt.Sprintf(" prev=%d/t%d n=%d commit=%d", m.Index, m.LogTerm, len(m.Entries), m.Commit)
 	case MsgAppResp:
-		s += fmt.Sprintf(" success=%t", m.Success)
+		if m.Success {
+			s += fmt.Sprintf(" ok idx=%d", m.Index)
+		} else {
+			s += fmt.Sprintf(" reject idx=%d hint=%d/t%d", m.Index, m.ConflictIndex, m.ConflictTerm)
+		}
 	}
 	return s
 }
