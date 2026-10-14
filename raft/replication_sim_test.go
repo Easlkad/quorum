@@ -250,24 +250,30 @@ func TestFigure8(t *testing.T) {
 func TestReplicationChaos(t *testing.T) {
 	for _, n := range sizes() {
 		for _, seed := range simtest.Seeds(t, 300) {
-			s := chaos(t, seed, n, 1000, 0.2)
-			waitConverged(t, s, 300)
-			// Every proposal is unique, so none may commit twice.
-			got := committedValues(s)
-			seen := map[string]bool{}
-			for _, v := range got {
-				if seen[v] {
-					simtest.Fatal(t, s, "%q committed twice", v)
-				}
-				seen[v] = true
-			}
-			// The healed cluster still makes progress.
-			l, _ := s.AgreedLeader()
-			propose(t, s, l, "final")
-			waitConverged(t, s, 100)
-			if c := committedValues(s); len(c) == 0 || c[len(c)-1] != "final" {
-				simtest.Fatal(t, s, "final proposal not committed last: %v", c[max(0, len(c)-3):])
-			}
+			checkAfterChaos(t, chaos(t, seed, n, 1000, 0.2))
 		}
+	}
+}
+
+// checkAfterChaos waits for the healed cluster to converge, checks that no
+// proposal committed twice and that a new one still commits.
+func checkAfterChaos(t *testing.T, s *sim.Sim) {
+	t.Helper()
+	waitConverged(t, s, 300)
+	// Every proposal is unique, so none may commit twice.
+	got := committedValues(s)
+	seen := map[string]bool{}
+	for _, v := range got {
+		if seen[v] {
+			simtest.Fatal(t, s, "%q committed twice", v)
+		}
+		seen[v] = true
+	}
+	// The healed cluster still makes progress.
+	l, _ := s.AgreedLeader()
+	propose(t, s, l, "final")
+	waitConverged(t, s, 100)
+	if c := committedValues(s); len(c) == 0 || c[len(c)-1] != "final" {
+		simtest.Fatal(t, s, "final proposal not committed last: %v", c[max(0, len(c)-3):])
 	}
 }

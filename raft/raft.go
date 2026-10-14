@@ -48,6 +48,12 @@ var (
 	// ErrEmptyProposal is returned by Propose for empty data, which is
 	// reserved for the no-op entry a new leader appends.
 	ErrEmptyProposal = errors.New("raft: empty proposal")
+	// ErrCompacted is returned by Compact for an index the latest snapshot
+	// already covers.
+	ErrCompacted = errors.New("raft: index already compacted")
+	// ErrUnapplied is returned by Compact for an index past the entries
+	// handed out for applying.
+	ErrUnapplied = errors.New("raft: index not applied yet")
 )
 
 // HardState is the term and vote that must reach stable storage before any
@@ -66,10 +72,23 @@ type Entry struct {
 	Data  []byte
 }
 
+// Snapshot is the state machine after applying every entry up to Index,
+// whose term is Term (§7). It replaces those entries in the log. The zero
+// Snapshot stands for the empty state before index 1.
+type Snapshot struct {
+	Index uint64
+	Term  uint64
+	Data  []byte
+}
+
 // Restore is the durable state a node restarts from.
 type Restore struct {
 	HardState HardState
-	// Entries is the whole persisted log, starting at index 1.
+	// Snapshot is the latest persisted snapshot, zero if none. The caller
+	// loads it into the state machine itself before applying anything.
+	Snapshot Snapshot
+	// Entries is the persisted log after the snapshot, starting at
+	// Snapshot.Index+1.
 	Entries []Entry
 }
 
@@ -95,9 +114,16 @@ type Config struct {
 }
 
 // Ready is the output of a Node since the previous Ready call. The caller
-// handles it in field order: persist HardState and Entries, then send
-// Messages, then apply CommittedEntries.
+// handles it in field order: persist Snapshot, HardState and Entries, then
+// send Messages, then apply Snapshot and CommittedEntries.
 type Ready struct {
+	// Snapshot is non-nil when the node took a new snapshot, from Compact
+	// or from the leader. Persisting it replaces the stored snapshot and
+	// drops the stored entries up to its Index; if the stored log has no
+	// entry at Index with Term, it drops every stored entry. If the state
+	// machine has not applied up to Index, it must load Data before
+	// CommittedEntries, which then continue from Index+1.
+	Snapshot *Snapshot
 	// HardState is non-nil when the term or vote changed. A vote that is
 	// sent but lost in a crash would let the node vote twice in one term.
 	HardState *HardState
@@ -108,7 +134,7 @@ type Ready struct {
 	Entries  []Entry
 	Messages []Message
 	// CommittedEntries are entries to apply to the state machine, in order.
-	// After a restart they start again from index 1.
+	// After a restart they start again just past the restored snapshot.
 	CommittedEntries []Entry
 	// ReadStates are confirmed ReadIndex requests. Each may be served once
 	// the state machine has applied up to its Index.
@@ -132,6 +158,9 @@ type Status struct {
 	Lead      ID
 	LastIndex uint64
 	Commit    uint64
+	// Snapshot is the index of the latest snapshot; the log holds only the
+	// entries after it.
+	Snapshot uint64
 }
 
 // progress is the leader's view of one follower (Figure 2, "Volatile state
@@ -162,10 +191,16 @@ type Node struct {
 	state State
 	lead  ID
 
-	log     []Entry // log[i] has index i+1
+	// snap replaces the log up to snap.Index, so log[i] has index
+	// snap.Index+i+1. Only committed entries are ever compacted, so
+	// snap.Index <= commit.
+	snap    Snapshot
+	log     []Entry
 	commit  uint64
-	applied uint64 // last index handed out in Ready.CommittedEntries
+	applied uint64 // last index handed out in Ready.CommittedEntries or Ready.Snapshot
 	stable  uint64 // last index handed out in Ready.Entries and still in the log
+	// newSnap is set while snap has not yet been handed out by Ready.
+	newSnap bool
 
 	votes map[ID]bool      // candidate only: responses received this term
 	prs   map[ID]*progress // leader only: every peer but us
@@ -212,11 +247,15 @@ func New(cfg Config) (*Node, error) {
 	case hs.Vote != None && !slices.Contains(peers, hs.Vote):
 		return nil, errors.New("raft: restored vote is not a peer")
 	}
-	var prevTerm uint64
+	snap := cfg.Restore.Snapshot
+	if (snap.Index == 0) != (snap.Term == 0) || snap.Term > hs.Term {
+		return nil, fmt.Errorf("raft: restored snapshot %d/t%d invalid at term %d", snap.Index, snap.Term, hs.Term)
+	}
+	prevTerm := snap.Term
 	for i, e := range cfg.Restore.Entries {
 		switch {
-		case e.Index != uint64(i)+1:
-			return nil, fmt.Errorf("raft: restored entry %d has index %d", i+1, e.Index)
+		case e.Index != snap.Index+uint64(i)+1:
+			return nil, fmt.Errorf("raft: restored entry %d has index %d", snap.Index+uint64(i)+1, e.Index)
 		case e.Term == 0 || e.Term < prevTerm || e.Term > hs.Term:
 			return nil, fmt.Errorf("raft: restored entry %d has term %d after term %d, current term %d", e.Index, e.Term, prevTerm, hs.Term)
 		}
@@ -227,7 +266,10 @@ func New(cfg Config) (*Node, error) {
 		peers:         peers,
 		term:          hs.Term,
 		vote:          hs.Vote,
+		snap:          snap,
 		log:           slices.Clone(cfg.Restore.Entries),
+		commit:        snap.Index,
+		applied:       snap.Index,
 		electionTick:  cfg.ElectionTick,
 		heartbeatTick: cfg.HeartbeatTick,
 		maxAppend:     cfg.MaxAppendEntries,
@@ -293,6 +335,26 @@ func (n *Node) ReadIndex(ctx uint64) error {
 	return nil
 }
 
+// Compact replaces the log up to index with a snapshot whose data is the state
+// machine after applying exactly the entries up to index; the next Ready hands
+// it out for persisting. The index must already have been handed out for
+// applying. The node keeps data, so the caller must not modify it afterwards.
+func (n *Node) Compact(index uint64, data []byte) error {
+	switch {
+	case index <= n.snap.Index:
+		return ErrCompacted
+	case index > n.applied:
+		return ErrUnapplied
+	}
+	// Applied entries were handed out for persisting no later than for
+	// applying, so the stored log holds the entry at index too.
+	term, rest := n.termAt(index), slices.Clone(n.log[n.offset(index+1):])
+	n.snap = Snapshot{Index: index, Term: term, Data: data}
+	n.log = rest
+	n.newSnap = true
+	return nil
+}
+
 // Step processes a message from a peer. Messages addressed to another node or
 // sent by a non-member are ignored.
 func (n *Node) Step(m Message) {
@@ -302,9 +364,9 @@ func (n *Node) Step(m Message) {
 	switch {
 	case m.Term > n.term:
 		// Rule for all servers: a newer term always wins. Only an
-		// AppendEntries tells us who leads it.
+		// AppendEntries or InstallSnapshot tells us who leads it.
 		lead := None
-		if m.Type == MsgApp {
+		if m.Type == MsgApp || m.Type == MsgSnap {
 			lead = m.From
 		}
 		// The election timer keeps running: only granting a vote or
@@ -320,7 +382,7 @@ func (n *Node) Step(m Message) {
 		switch m.Type {
 		case MsgVote:
 			n.send(Message{Type: MsgVoteResp, To: m.From})
-		case MsgApp:
+		case MsgApp, MsgSnap:
 			n.send(Message{Type: MsgAppResp, To: m.From})
 		}
 		return
@@ -335,6 +397,8 @@ func (n *Node) Step(m Message) {
 		}
 	case MsgApp:
 		n.handleApp(m)
+	case MsgSnap:
+		n.handleSnap(m)
 	case MsgAppResp:
 		if n.state == Leader {
 			n.handleAppResp(m)
@@ -346,16 +410,21 @@ func (n *Node) Step(m Message) {
 func (n *Node) Ready() Ready {
 	rd := Ready{Messages: n.msgs}
 	n.msgs = nil
+	if n.newSnap {
+		snap := n.snap
+		rd.Snapshot = &snap
+		n.newSnap = false
+	}
 	if hs := n.hardState(); hs != n.saved {
 		n.saved = hs
 		rd.HardState = &hs
 	}
 	if n.stable < n.lastIndex() {
-		rd.Entries = slices.Clone(n.log[n.stable:])
+		rd.Entries = slices.Clone(n.log[n.offset(n.stable+1):])
 		n.stable = n.lastIndex()
 	}
 	if n.applied < n.commit {
-		rd.CommittedEntries = slices.Clone(n.log[n.applied:n.commit])
+		rd.CommittedEntries = slices.Clone(n.log[n.offset(n.applied+1):n.offset(n.commit+1)])
 		n.applied = n.commit
 	}
 	rd.ReadStates = n.readStates
@@ -367,9 +436,12 @@ func (n *Node) Ready() Ready {
 func (n *Node) Status() Status {
 	return Status{
 		ID: n.id, State: n.state, Term: n.term, Vote: n.vote, Lead: n.lead,
-		LastIndex: n.lastIndex(), Commit: n.commit,
+		LastIndex: n.lastIndex(), Commit: n.commit, Snapshot: n.snap.Index,
 	}
 }
+
+// Snapshot returns the node's latest snapshot. Its Data must not be modified.
+func (n *Node) Snapshot() Snapshot { return n.snap }
 
 func (n *Node) hardState() HardState { return HardState{Term: n.term, Vote: n.vote} }
 
@@ -460,19 +532,32 @@ func (n *Node) handleVoteResp(m Message) {
 	}
 }
 
-// handleApp is the receiver side of AppendEntries (Figure 2).
-func (n *Node) handleApp(m Message) {
+// followLeader handles an AppendEntries or InstallSnapshot from the leader of
+// our term.
+func (n *Node) followLeader(m Message) {
 	switch n.state {
 	case Leader:
 		// Election safety (§5.2) makes this impossible: some majority
 		// would have voted for both of us in one term.
-		panic(fmt.Sprintf("raft: node %d leads term %d but got AppendEntries from %d", n.id, n.term, m.From))
+		panic(fmt.Sprintf("raft: node %d leads term %d but got %s from %d", n.id, n.term, m.Type, m.From))
 	case Candidate:
 		// Someone else won this term (§5.2).
 		n.becomeFollower(n.term, m.From)
 	}
 	n.lead = m.From
 	n.electionElapsed = 0
+}
+
+// handleApp is the receiver side of AppendEntries (Figure 2).
+func (n *Node) handleApp(m Message) {
+	n.followLeader(m)
+
+	// Everything up to our snapshot is committed, so it is in the leader's
+	// log too; resume right after it.
+	if m.Index < n.snap.Index {
+		n.send(Message{Type: MsgAppResp, To: m.From, Index: n.snap.Index, Success: true, ReadRound: m.ReadRound})
+		return
+	}
 
 	// Consistency check: our log must contain the entry before Entries.
 	if m.Index > n.lastIndex() {
@@ -481,7 +566,7 @@ func (n *Node) handleApp(m Message) {
 	}
 	if t := n.termAt(m.Index); t != m.LogTerm {
 		first := m.Index
-		for first > 1 && n.termAt(first-1) == t {
+		for first > n.snap.Index+1 && n.termAt(first-1) == t {
 			first--
 		}
 		n.send(Message{Type: MsgAppResp, To: m.From, Index: m.Index, ConflictTerm: t, ConflictIndex: first, ReadRound: m.ReadRound})
@@ -499,7 +584,7 @@ func (n *Node) handleApp(m Message) {
 			if e.Index <= n.commit {
 				panic(fmt.Sprintf("raft: node %d would overwrite committed entry %d (commit %d)", n.id, e.Index, n.commit))
 			}
-			n.log = n.log[:e.Index-1]
+			n.log = n.log[:n.offset(e.Index)]
 			n.stable = min(n.stable, e.Index-1)
 		}
 		n.log = append(n.log, m.Entries[i:]...)
@@ -513,6 +598,30 @@ func (n *Node) handleApp(m Message) {
 		n.commit = c
 	}
 	n.send(Message{Type: MsgAppResp, To: m.From, Index: last, Success: true, ReadRound: m.ReadRound})
+}
+
+// handleSnap is the receiver side of InstallSnapshot (§7). A snapshot is
+// answered like an AppendEntries that delivered every entry up to its index.
+func (n *Node) handleSnap(m Message) {
+	n.followLeader(m)
+	s := m.Snapshot
+	// A snapshot within our commit index brings nothing new: it may be a
+	// stale or duplicate message.
+	if s.Index > n.commit {
+		if s.Index <= n.lastIndex() && n.termAt(s.Index) == s.Term {
+			// We hold its last entry, and by Log Matching everything
+			// before it: keep the entries that follow (§7).
+			n.log = slices.Clone(n.log[n.offset(s.Index+1):])
+			n.stable = max(n.stable, s.Index)
+		} else {
+			n.log = nil
+			n.stable = s.Index
+		}
+		n.snap = s
+		n.commit, n.applied = s.Index, s.Index
+		n.newSnap = true
+	}
+	n.send(Message{Type: MsgAppResp, To: m.From, Index: s.Index, Success: true, ReadRound: m.ReadRound})
 }
 
 func (n *Node) handleAppResp(m Message) {
@@ -547,8 +656,9 @@ func (n *Node) handleAppResp(m Message) {
 // term per round trip instead of one entry (end of §5.3).
 func (n *Node) backtrack(m Message) uint64 {
 	if m.ConflictTerm != 0 {
-		// Terms grow along the log, so stop once they drop below the hint.
-		for i := m.Index - 1; i > 0 && n.termAt(i) >= m.ConflictTerm; i-- {
+		// Terms grow along the log, so stop once they drop below the hint,
+		// or at the snapshot, before which terms are unknown.
+		for i := m.Index - 1; i > 0 && i >= n.snap.Index && n.termAt(i) >= m.ConflictTerm; i-- {
 			if n.termAt(i) == m.ConflictTerm {
 				return i + 1 // we share that term up to i: resume after it
 			}
@@ -620,10 +730,17 @@ func (n *Node) broadcastAppend() {
 
 // sendAppend sends to a follower the entries from its next index on, up to
 // the batch limit; with none to send it is a heartbeat. Either way it probes
-// the follower's log at next-1.
+// the follower's log at next-1. If those entries are compacted, it sends the
+// snapshot instead.
 func (n *Node) sendAppend(to ID) {
 	pr := n.prs[to]
 	prev := pr.next - 1
+	if prev < n.snap.Index {
+		// Data is never modified, so the message can share it.
+		n.send(Message{Type: MsgSnap, To: to, Snapshot: n.snap, ReadRound: n.readRound})
+		pr.wait = true
+		return
+	}
 	hi := n.lastIndex()
 	if n.maxAppend > 0 {
 		hi = min(hi, prev+uint64(n.maxAppend))
@@ -631,7 +748,7 @@ func (n *Node) sendAppend(to ID) {
 	m := Message{Type: MsgApp, To: to, Index: prev, LogTerm: n.termAt(prev), Commit: n.commit, ReadRound: n.readRound}
 	if prev < hi {
 		// A copy: the message may outlive this slice of our log.
-		m.Entries = slices.Clone(n.log[prev:hi])
+		m.Entries = slices.Clone(n.log[n.offset(prev+1):n.offset(hi+1)])
 	}
 	n.send(m)
 	pr.wait = true
@@ -644,17 +761,27 @@ func (n *Node) send(m Message) {
 	n.msgs = append(n.msgs, m)
 }
 
-func (n *Node) lastIndex() uint64 { return uint64(len(n.log)) }
+func (n *Node) lastIndex() uint64 { return n.snap.Index + uint64(len(n.log)) }
 
 func (n *Node) lastTerm() uint64 { return n.termAt(n.lastIndex()) }
 
-// termAt returns the term of the entry at index i, which must be in the log;
-// index 0 is the empty position before the first entry and has term 0.
-func (n *Node) termAt(i uint64) uint64 {
-	if i == 0 {
-		return 0
+// offset returns the position in n.log of index i, which must come after
+// the snapshot.
+func (n *Node) offset(i uint64) int {
+	if i <= n.snap.Index {
+		panic(fmt.Sprintf("raft: node %d: index %d is compacted (snapshot %d)", n.id, i, n.snap.Index))
 	}
-	return n.log[i-1].Term
+	return int(i - n.snap.Index - 1)
+}
+
+// termAt returns the term of the entry at index i, which must be in the log
+// or be the snapshot's last index. Without a snapshot that is index 0, the
+// empty position before the first entry, with term 0.
+func (n *Node) termAt(i uint64) uint64 {
+	if i == n.snap.Index {
+		return n.snap.Term
+	}
+	return n.log[n.offset(i)].Term
 }
 
 // upToDate reports whether a candidate's log (candIndex, candTerm) is at least

@@ -131,10 +131,8 @@ func encode(r Request) []byte {
 	b = append(b, byte(r.Op.Kind))
 	b = binary.AppendUvarint(b, r.Client)
 	b = binary.AppendUvarint(b, r.Seq)
-	b = binary.AppendUvarint(b, uint64(len(r.Op.Key)))
-	b = append(b, r.Op.Key...)
-	b = binary.AppendUvarint(b, uint64(len(r.Op.Value)))
-	b = append(b, r.Op.Value...)
+	b = appendString(b, r.Op.Key)
+	b = appendString(b, r.Op.Value)
 	return b
 }
 
@@ -145,31 +143,52 @@ func decode(b []byte) (Request, error) {
 		return Request{}, errCorrupt
 	}
 	r := Request{Op: Op{Kind: OpKind(b[0])}}
-	b = b[1:]
-	uvarint := func() (uint64, bool) {
-		v, n := binary.Uvarint(b)
-		if n <= 0 {
-			return 0, false
-		}
-		b = b[n:]
-		return v, true
-	}
-	str := func() (string, bool) {
-		l, ok := uvarint()
-		if !ok || l > uint64(len(b)) {
-			return "", false
-		}
-		s := string(b[:l])
-		b = b[l:]
-		return s, true
-	}
-	var ok1, ok2, ok3, ok4 bool
-	r.Client, ok1 = uvarint()
-	r.Seq, ok2 = uvarint()
-	r.Op.Key, ok3 = str()
-	r.Op.Value, ok4 = str()
-	if !ok1 || !ok2 || !ok3 || !ok4 || len(b) != 0 {
+	rd := reader{b: b[1:], ok: true}
+	r.Client = rd.uvarint()
+	r.Seq = rd.uvarint()
+	r.Op.Key = rd.string()
+	r.Op.Value = rd.string()
+	if !rd.done() {
 		return Request{}, errCorrupt
 	}
 	return r, nil
 }
+
+func appendString(b []byte, s string) []byte {
+	b = binary.AppendUvarint(b, uint64(len(s)))
+	return append(b, s...)
+}
+
+// reader decodes uvarints and length-prefixed strings. After the first
+// malformed field ok is false and every read returns zero.
+type reader struct {
+	b  []byte
+	ok bool
+}
+
+func (r *reader) uvarint() uint64 {
+	if !r.ok {
+		return 0
+	}
+	v, n := binary.Uvarint(r.b)
+	if n <= 0 {
+		r.ok = false
+		return 0
+	}
+	r.b = r.b[n:]
+	return v
+}
+
+func (r *reader) string() string {
+	l := r.uvarint()
+	if !r.ok || l > uint64(len(r.b)) {
+		r.ok = false
+		return ""
+	}
+	s := string(r.b[:l])
+	r.b = r.b[l:]
+	return s
+}
+
+// done reports whether every read succeeded and consumed the whole input.
+func (r *reader) done() bool { return r.ok && len(r.b) == 0 }

@@ -8,6 +8,7 @@ import (
 	"github.com/Easlkad/quorum/internal/lincheck"
 	"github.com/Easlkad/quorum/internal/sim"
 	"github.com/Easlkad/quorum/internal/simtest"
+	"github.com/Easlkad/quorum/raft"
 )
 
 func sizes() []int { return []int{3, 5} }
@@ -115,11 +116,48 @@ func TestKVSlowMessages(t *testing.T) {
 
 func TestKVSimulationIsDeterministic(t *testing.T) {
 	run := func(seed uint64) uint64 {
-		s := sim.New(sim.Config{Seed: seed, Nodes: 5, Clients: 5, Network: simtest.ChaosNetwork})
+		s := sim.New(sim.Config{Seed: seed, Nodes: 5, Clients: 5, SnapshotEvery: 10, Network: simtest.ChaosNetwork})
 		simtest.Chaos(t, s, rand.New(rand.NewPCG(seed, 7)), 500, nil)
 		return s.Fingerprint()
 	}
 	if a, b := run(42), run(42); a != b {
 		t.Fatalf("same seed, different runs: %x vs %x", a, b)
+	}
+}
+
+// Chaos with frequent compaction: nodes restart from their snapshots, and
+// those that fell behind catch up from the leader's.
+func TestKVSnapshotChaos(t *testing.T) {
+	installs := 0
+	for _, n := range sizes() {
+		for _, seed := range simtest.Seeds(t, 200) {
+			s := sim.New(sim.Config{Seed: seed, Nodes: n, Clients: 5, SnapshotEvery: 10, Network: simtest.ChaosNetwork})
+			simtest.Chaos(t, s, rand.New(rand.NewPCG(seed, 7)), 1000, nil)
+			finish(t, s)
+			installs += s.Installs()
+		}
+	}
+	if installs == 0 {
+		t.Fatal("no run installed a snapshot")
+	}
+}
+
+// A follower cut off while clients keep writing comes back behind the
+// leader's snapshot and must take it, sessions included.
+func TestKVSnapshotLaggingFollower(t *testing.T) {
+	for _, n := range sizes() {
+		for _, seed := range simtest.Seeds(t, 100) {
+			s := sim.New(sim.Config{Seed: seed, Nodes: n, Clients: 5, SnapshotEvery: 10})
+			l := simtest.WaitStable(t, s, 200)
+			f := raft.ID(int(l)%n + 1)
+			s.Isolate(f)
+			simtest.Check(t, s, s.RunTicks(300))
+			installs := s.Installs()
+			s.Heal()
+			finish(t, s)
+			if s.Installs() == installs {
+				simtest.Fatal(t, s, "follower %d caught up without a snapshot", f)
+			}
+		}
 	}
 }

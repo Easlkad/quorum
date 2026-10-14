@@ -121,7 +121,7 @@ func run(t *testing.T, n *raft.Node, s *Server) []Reply {
 
 func TestServerSingleNode(t *testing.T) {
 	n := newNode(t, 1, 1)
-	s := NewServer(n)
+	s := newServer(t, n, 0)
 	if s.Handle(put(1, 1, "a", "x")); !slices.Equal(run(t, n, s), []Reply{{Client: 1, Seq: 1, Status: NotLeader}}) {
 		t.Fatal("follower did not answer NotLeader")
 	}
@@ -156,7 +156,7 @@ func TestServerSingleNode(t *testing.T) {
 // A write whose entry is replaced by another leader's gets Retry.
 func TestServerWriteLosesItsIndex(t *testing.T) {
 	n := newNode(t, 1, 1, 2, 3)
-	s := NewServer(n)
+	s := newServer(t, n, 0)
 	lead(t, n)
 	run(t, n, s)
 	s.Handle(put(1, 1, "a", "mine")) // index 2, term 1
@@ -177,7 +177,7 @@ func TestServerWriteLosesItsIndex(t *testing.T) {
 // A read that is not confirmed before the leader steps down fails.
 func TestServerReadFailsOnStepDown(t *testing.T) {
 	n := newNode(t, 1, 1, 2, 3)
-	s := NewServer(n)
+	s := newServer(t, n, 0)
 	lead(t, n)
 	run(t, n, s)
 	s.Handle(Request{Client: 1, Seq: 1, Op: Op{Kind: Get, Key: "a"}})
@@ -189,4 +189,13 @@ func TestServerReadFailsOnStepDown(t *testing.T) {
 	if !slices.Equal(got, []Reply{{Client: 1, Seq: 1, Status: NotLeader, Leader: 3}}) {
 		t.Fatalf("replies %v, want NotLeader pointing at 3", got)
 	}
+}
+
+func newServer(t *testing.T, n *raft.Node, snapshotEvery uint64) *Server {
+	t.Helper()
+	s, err := NewServer(n, snapshotEvery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }

@@ -12,8 +12,11 @@ const (
 	MsgVoteResp
 	// MsgApp is an AppendEntries RPC; with no entries it is a heartbeat.
 	MsgApp
-	// MsgAppResp answers MsgApp.
+	// MsgAppResp answers MsgApp and MsgSnap.
 	MsgAppResp
+	// MsgSnap is an InstallSnapshot RPC (§7). It carries the whole
+	// snapshot in one message, not in chunks.
+	MsgSnap
 )
 
 func (t MsgType) String() string {
@@ -26,6 +29,8 @@ func (t MsgType) String() string {
 		return "App"
 	case MsgAppResp:
 		return "AppResp"
+	case MsgSnap:
+		return "Snap"
 	}
 	return fmt.Sprintf("MsgType(%d)", uint8(t))
 }
@@ -64,8 +69,11 @@ type Message struct {
 	ConflictTerm  uint64
 	ConflictIndex uint64
 
-	// MsgApp: the leader's latest ReadIndex round. MsgAppResp: the round of
-	// the MsgApp it answers, accepted or not.
+	// MsgSnap: the leader's latest snapshot.
+	Snapshot Snapshot
+
+	// MsgApp and MsgSnap: the leader's latest ReadIndex round. MsgAppResp:
+	// the round of the message it answers, accepted or not.
 	ReadRound uint64
 }
 
@@ -78,6 +86,8 @@ func (m Message) String() string {
 		s += fmt.Sprintf(" granted=%t", m.Granted)
 	case MsgApp:
 		s += fmt.Sprintf(" prev=%d/t%d n=%d commit=%d", m.Index, m.LogTerm, len(m.Entries), m.Commit)
+	case MsgSnap:
+		s += fmt.Sprintf(" snap=%d/t%d", m.Snapshot.Index, m.Snapshot.Term)
 	case MsgAppResp:
 		if m.Success {
 			s += fmt.Sprintf(" ok idx=%d", m.Index)
@@ -85,7 +95,7 @@ func (m Message) String() string {
 			s += fmt.Sprintf(" reject idx=%d hint=%d/t%d", m.Index, m.ConflictIndex, m.ConflictTerm)
 		}
 	}
-	if (m.Type == MsgApp || m.Type == MsgAppResp) && m.ReadRound > 0 {
+	if m.ReadRound > 0 {
 		s += fmt.Sprintf(" read=%d", m.ReadRound)
 	}
 	return s

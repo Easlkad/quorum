@@ -48,6 +48,10 @@ type Config struct {
 	MaxAppendEntries int
 	Network          Network
 	TraceLen         int // events kept for Trace, 400
+	// SnapshotEvery, when positive, has every node compact its log each
+	// time that many entries have been applied since its latest snapshot.
+	// Without clients the snapshot holds a digest of the applied entries.
+	SnapshotEvery int
 
 	// Clients, when positive, runs that many key-value clients; every node
 	// then serves a kv.Server, and its log may only hold kv commands.
@@ -111,10 +115,16 @@ type Sim struct {
 
 	leaders map[uint64]raft.ID             // term → the node that led it
 	votes   map[uint64]map[raft.ID]raft.ID // term → voter → persisted vote
-	// committed holds every entry some node has applied, entry i at i-1.
+	// committed holds every entry some node has applied, entry i at i-1;
+	// digests[i-1] is the digest of applying entries 1..i.
 	committed []raft.Entry
+	digests   []uint64
 	// entries maps every (index, term) ever persisted to what it stands for.
 	entries map[[2]uint64]entryID
+	// snaps maps the index of every snapshot persisted to its data.
+	snaps map[uint64]string
+	// installs counts snapshots loaded into a state machine from a leader.
+	installs int
 
 	clients []*client
 	stopped bool // clients start no new operations
@@ -131,9 +141,32 @@ type node struct {
 	r       *raft.Node // nil while crashed
 	kv      *kv.Server // with clients only
 	disk    raft.Restore
-	applied uint64 // last index applied since the node (re)started
-	phase   int
-	last    raft.Status
+	applied uint64 // last index the node's state machine reflects
+	// digest is the state machine without clients: a hash chained over
+	// the entries applied, so equal digests mean equal histories.
+	digest uint64
+	phase  int
+	last   raft.Status
+}
+
+// diskEntry returns the entry n has stored at index i, unless i is past the
+// end of its log or compacted into its snapshot.
+func (n *node) diskEntry(i uint64) (raft.Entry, bool) {
+	base := n.disk.Snapshot.Index
+	if i <= base || i > base+uint64(len(n.disk.Entries)) {
+		return raft.Entry{}, false
+	}
+	return n.disk.Entries[i-base-1], true
+}
+
+// diskLast returns the index and term of the last entry n has stored, in its
+// log or as its snapshot's last.
+func (n *node) diskLast() (index, term uint64) {
+	if l := len(n.disk.Entries); l > 0 {
+		e := n.disk.Entries[l-1]
+		return e.Index, e.Term
+	}
+	return n.disk.Snapshot.Index, n.disk.Snapshot.Term
 }
 
 // entryID is what the Log Matching Property pins down for an (index, term):
@@ -154,6 +187,7 @@ func New(cfg Config) *Sim {
 		leaders: map[uint64]raft.ID{},
 		votes:   map[uint64]map[raft.ID]raft.ID{},
 		entries: map[[2]uint64]entryID{},
+		snaps:   map[uint64]string{},
 		trace:   make([]Event, cfg.TraceLen),
 	}
 	s.checkNetwork(s.net)
@@ -196,9 +230,13 @@ func (s *Sim) start(n *node) {
 	}
 	n.r = r
 	if s.cfg.Clients > 0 {
-		n.kv = kv.NewServer(r)
+		if n.kv, err = kv.NewServer(r, uint64(s.cfg.SnapshotEvery)); err != nil {
+			panic(err)
+		}
+	} else {
+		n.digest = decodeDigest(n.disk.Snapshot.Data)
 	}
-	n.applied = 0
+	n.applied = n.disk.Snapshot.Index
 	n.phase = s.rng.IntN(s.cfg.TickSteps)
 	n.last = r.Status()
 }
@@ -288,28 +326,33 @@ func (s *Sim) Propose(id raft.ID, data []byte) (index, term uint64, err error) {
 	return index, term, err
 }
 
-// Log returns a node's persisted log.
+// Log returns a node's persisted log: the entries after its snapshot.
 func (s *Sim) Log(id raft.ID) []raft.Entry {
 	return append([]raft.Entry(nil), s.node(id).disk.Entries...)
 }
 
-// Applied returns the last index a node has applied since it (re)started.
+// Snapshot returns a node's persisted snapshot, zero if it has none.
+func (s *Sim) Snapshot(id raft.ID) raft.Snapshot { return s.node(id).disk.Snapshot }
+
+// Installs returns how many snapshots nodes have received from a leader and
+// loaded into their state machine.
+func (s *Sim) Installs() int { return s.installs }
+
+// Applied returns the last index a node's state machine reflects, through
+// its snapshot or entries applied since it (re)started.
 func (s *Sim) Applied(id raft.ID) uint64 { return s.node(id).applied }
 
 // Committed returns, in log order, every entry that some node has applied.
 func (s *Sim) Committed() []raft.Entry { return append([]raft.Entry(nil), s.committed...) }
 
-// Converged reports whether every node is running, all logs are identical
-// and every node has applied its whole log.
+// Converged reports whether every node is running, all logs end in the same
+// entry and every node has applied its whole log. Snapshots may differ.
 func (s *Sim) Converged() bool {
-	want := s.nodes[0].disk.Entries
+	wantIndex, wantTerm := s.nodes[0].diskLast()
 	for _, n := range s.nodes {
-		log := n.disk.Entries
-		if n.r == nil || len(log) != len(want) || n.applied != uint64(len(log)) {
-			return false
-		}
 		// Equal last entries mean equal logs, by Log Matching (checked).
-		if len(log) > 0 && !sameEntry(log[len(log)-1], want[len(want)-1]) {
+		index, term := n.diskLast()
+		if n.r == nil || index != wantIndex || term != wantTerm || n.applied != index {
 			return false
 		}
 	}
@@ -463,6 +506,9 @@ func (s *Sim) call(n *node, f func()) {
 // checks the invariants against its new status.
 func (s *Sim) process(n *node) {
 	rd := n.r.Ready()
+	if rd.Snapshot != nil {
+		s.persistSnapshot(n, *rd.Snapshot)
+	}
 	if rd.HardState != nil {
 		s.persist(n, *rd.HardState)
 	}
@@ -472,6 +518,13 @@ func (s *Sim) process(n *node) {
 	for _, m := range rd.Messages {
 		s.send(m)
 	}
+	if snap := rd.Snapshot; snap != nil && snap.Index > n.applied {
+		s.installs++
+		n.applied = snap.Index
+		if n.kv == nil {
+			n.digest = decodeDigest(snap.Data)
+		}
+	}
 	s.apply(n, rd.CommittedEntries)
 	if n.kv != nil {
 		if err := n.kv.Apply(rd); err != nil {
@@ -480,8 +533,53 @@ func (s *Sim) process(n *node) {
 		for _, rep := range n.kv.Replies() {
 			s.transmit(envelope{rep: &rep, node: n.id})
 		}
+	} else if every := uint64(s.cfg.SnapshotEvery); every > 0 && n.applied-n.r.Status().Snapshot >= every {
+		if err := n.r.Compact(n.applied, encodeDigest(n.digest)); err != nil {
+			s.fail("node %d: compact at %d: %v", n.id, n.applied, err)
+		}
 	}
 	s.observe(n)
+}
+
+// persistSnapshot stores a snapshot and drops the entries it covers, or the
+// whole log if the log does not hold the snapshot's last entry. It checks
+// that snapshots only move forward and hold committed entries only, that
+// every snapshot taken at an index holds the same data and, without
+// clients, the digest of the committed entries up to it, and that no entry
+// dropped past the snapshot was applied.
+func (s *Sim) persistSnapshot(n *node, snap raft.Snapshot) {
+	s.record(Event{Kind: EvSnapshot, Node: n.id, Note: fmt.Sprintf("%d/t%d", snap.Index, snap.Term)})
+	switch {
+	case snap.Index <= n.disk.Snapshot.Index:
+		s.fail("node %d persisted snapshot %d after snapshot %d", n.id, snap.Index, n.disk.Snapshot.Index)
+		return
+	case snap.Index > uint64(len(s.committed)) || s.committed[snap.Index-1].Term != snap.Term:
+		s.fail("node %d persisted snapshot %d/t%d of uncommitted entries", n.id, snap.Index, snap.Term)
+		return
+	}
+	if prev, ok := s.snaps[snap.Index]; ok && prev != string(snap.Data) {
+		s.fail("node %d persisted snapshot %d with data differing from another node's", n.id, snap.Index)
+	}
+	s.snaps[snap.Index] = string(snap.Data)
+	if n.kv == nil && decodeDigest(snap.Data) != s.digests[snap.Index-1] {
+		s.fail("node %d persisted snapshot %d whose digest does not match the committed entries", n.id, snap.Index)
+	}
+	var kept []raft.Entry
+	if e, ok := n.diskEntry(snap.Index); ok && e.Term == snap.Term {
+		kept = n.disk.Entries[snap.Index-n.disk.Snapshot.Index:]
+	} else {
+		for _, old := range n.disk.Entries {
+			if old.Index > snap.Index && s.isCommitted(old) {
+				s.fail("node %d dropped committed entry %d/t%d for snapshot %d/t%d", n.id, old.Index, old.Term, snap.Index, snap.Term)
+			}
+		}
+	}
+	n.disk.Snapshot = snap
+	n.disk.Entries = append([]raft.Entry(nil), kept...)
+}
+
+func (s *Sim) isCommitted(e raft.Entry) bool {
+	return e.Index <= uint64(len(s.committed)) && sameEntry(e, s.committed[e.Index-1])
 }
 
 func (s *Sim) persist(n *node, hs raft.HardState) {
@@ -508,30 +606,31 @@ func (s *Sim) persist(n *node, hs raft.HardState) {
 // (index, term) always stands for the same data after the same term, so by
 // induction two logs that share an entry share everything before it.
 func (s *Sim) persistEntries(n *node, ents []raft.Entry) {
-	log := n.disk.Entries
+	log, base := n.disk.Entries, n.disk.Snapshot.Index
 	first := ents[0].Index
-	if first < 1 || first > uint64(len(log))+1 {
-		s.fail("node %d persisted entries from %d onto a log of %d", n.id, first, len(log))
+	if first <= base || first > base+uint64(len(log))+1 {
+		s.fail("node %d persisted entries from %d onto snapshot %d and a log of %d", n.id, first, base, len(log))
 		return
 	}
-	for _, old := range log[first-1:] {
+	keep := first - base - 1
+	for _, old := range log[keep:] {
 		if st := n.r.Status(); st.State == raft.Leader {
 			s.fail("leader %d overwrote its entry %d/t%d in term %d", n.id, old.Index, old.Term, st.Term)
 		}
-		if old.Index <= uint64(len(s.committed)) && sameEntry(old, s.committed[old.Index-1]) {
+		if s.isCommitted(old) {
 			s.fail("node %d overwrote committed entry %d/t%d", n.id, old.Index, old.Term)
 		}
 	}
-	log = append(log[:first-1:first-1], ents...)
+	log = append(log[:keep:keep], ents...)
 	n.disk.Entries = log
 	for i, e := range ents {
 		if e.Index != first+uint64(i) {
 			s.fail("node %d persisted entry %d at index %d", n.id, e.Index, first+uint64(i))
 			return
 		}
-		id := entryID{data: string(e.Data)}
-		if e.Index > 1 {
-			id.prevTerm = log[e.Index-2].Term
+		id := entryID{data: string(e.Data), prevTerm: n.disk.Snapshot.Term}
+		if e.Index > base+1 {
+			id.prevTerm = log[e.Index-base-2].Term
 		}
 		key := [2]uint64{e.Index, e.Term}
 		if prev, ok := s.entries[key]; !ok {
@@ -547,10 +646,11 @@ func (s *Sim) persistEntries(n *node, ents []raft.Entry) {
 // index order, and no two nodes ever apply different entries at one index.
 func (s *Sim) apply(n *node, ents []raft.Entry) {
 	for _, e := range ents {
+		stored, ok := n.diskEntry(e.Index)
 		switch {
 		case e.Index != n.applied+1:
 			s.fail("node %d applied %d after %d", n.id, e.Index, n.applied)
-		case e.Index > uint64(len(n.disk.Entries)) || !sameEntry(e, n.disk.Entries[e.Index-1]):
+		case !ok || !sameEntry(e, stored):
 			s.fail("node %d applied %d/t%d without persisting it", n.id, e.Index, e.Term)
 		case e.Index <= uint64(len(s.committed)):
 			if c := s.committed[e.Index-1]; !sameEntry(e, c) {
@@ -559,9 +659,39 @@ func (s *Sim) apply(n *node, ents []raft.Entry) {
 			}
 		default:
 			s.committed = append(s.committed, e)
+			s.digests = append(s.digests, chain(s.lastDigest(), e))
 		}
 		n.applied = e.Index
+		if n.kv == nil {
+			n.digest = chain(n.digest, e)
+		}
 	}
+}
+
+func (s *Sim) lastDigest() uint64 {
+	if len(s.digests) == 0 {
+		return 0
+	}
+	return s.digests[len(s.digests)-1]
+}
+
+// chain folds an applied entry into a digest.
+func chain(d uint64, e raft.Entry) uint64 {
+	h := fnv.New64a()
+	var b [24]byte
+	h.Write(binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint64(b[:0], d), e.Index), e.Term))
+	h.Write(e.Data)
+	return h.Sum64()
+}
+
+func encodeDigest(d uint64) []byte { return binary.LittleEndian.AppendUint64(nil, d) }
+
+// decodeDigest reads a digest snapshot; no snapshot is the empty digest.
+func decodeDigest(b []byte) uint64 {
+	if len(b) != 8 {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(b)
 }
 
 func sameEntry(a, b raft.Entry) bool {
@@ -631,9 +761,9 @@ func (s *Sim) observe(n *node) {
 	if votes < len(s.nodes)/2+1 {
 		s.fail("node %d leads term %d with only %d persisted votes", n.id, st.Term, votes)
 	}
-	log := n.disk.Entries
-	for _, c := range s.committed {
-		if c.Index > uint64(len(log)) || !sameEntry(c, log[c.Index-1]) {
+	// Entries up to the snapshot were committed when it was persisted.
+	for _, c := range s.committed[n.disk.Snapshot.Index:] {
+		if e, ok := n.diskEntry(c.Index); !ok || !sameEntry(c, e) {
 			s.fail("leader completeness: node %d leads term %d without committed entry %d/t%d", n.id, st.Term, c.Index, c.Term)
 			return
 		}
@@ -641,12 +771,17 @@ func (s *Sim) observe(n *node) {
 }
 
 // checkCommit verifies that the leader's entry at index c, and with it by Log
-// Matching everything before it, is on the disks of a quorum.
+// Matching everything before it, is on the disks of a quorum. A snapshot
+// past c counts: it holds only entries committed earlier.
 func (s *Sim) checkCommit(l *node, c uint64) {
-	e := l.disk.Entries[c-1]
+	e, ok := l.diskEntry(c)
+	if !ok {
+		s.fail("leader %d committed %d, which it has not stored", l.id, c)
+		return
+	}
 	copies := 0
 	for _, n := range s.nodes {
-		if c <= uint64(len(n.disk.Entries)) && sameEntry(n.disk.Entries[c-1], e) {
+		if stored, ok := n.diskEntry(c); c <= n.disk.Snapshot.Index || ok && sameEntry(stored, e) {
 			copies++
 		}
 	}
@@ -690,9 +825,10 @@ const (
 	EvRestart
 	EvPartition
 	EvHeal
-	EvPropose // a leader accepted a client proposal
-	EvFail    // invariant violation or panic
-	EvClient  // a key-value client started, resent or finished an operation
+	EvPropose  // a leader accepted a client proposal
+	EvFail     // invariant violation or panic
+	EvClient   // a key-value client started, resent or finished an operation
+	EvSnapshot // a node persisted a snapshot
 )
 
 // Event is one entry of the simulation trace.
@@ -733,6 +869,8 @@ func (e Event) String() string {
 		return prefix + "heal"
 	case EvPropose:
 		return prefix + fmt.Sprintf("n%d propose %s", e.Node, e.Note)
+	case EvSnapshot:
+		return prefix + fmt.Sprintf("n%d snapshot %s", e.Node, e.Note)
 	case EvFail:
 		return prefix + "FAIL " + e.Note
 	}
@@ -755,7 +893,7 @@ func (s *Sim) mix(e Event) {
 	p = binary.LittleEndian.AppendUint64(p, uint64(e.Node)<<32|uint64(e.Msg.From)<<16|uint64(e.Msg.To))
 	p = binary.LittleEndian.AppendUint64(p, e.Msg.Term^e.Status.Term<<32)
 	p = binary.LittleEndian.AppendUint64(p, uint64(e.Status.Vote)<<32|uint64(e.Status.Lead))
-	p = binary.LittleEndian.AppendUint64(p, e.Msg.Index^e.Msg.Commit<<24^uint64(len(e.Msg.Entries))<<48)
+	p = binary.LittleEndian.AppendUint64(p, e.Msg.Index^e.Msg.Commit<<24^uint64(len(e.Msg.Entries))<<48^e.Msg.Snapshot.Index<<56)
 	p = binary.LittleEndian.AppendUint64(p, e.Status.LastIndex^e.Status.Commit<<32)
 	h := fnv.New64a()
 	h.Write(p)

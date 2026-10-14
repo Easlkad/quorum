@@ -5,23 +5,26 @@ of an Understandable Consensus Algorithm*), without a Raft library, and tested
 with a deterministic simulation.
 
 **Status:** leader election, log replication, crash recovery from a persisted
-log, and a key-value store with exactly-once writes and linearizable reads,
-checked for linearizability under faults. Snapshots and the network transport
-come next.
+log, log compaction with snapshots and InstallSnapshot, and a key-value
+store with exactly-once writes and linearizable reads, checked for
+linearizability under faults. The network transport and the live demo come
+next.
 
 ## Layout
 
 - `raft/` — the consensus core. A `Node` is a pure state machine: `Tick()`
   advances its logical clock, `Step(msg)` feeds it a message, `Propose(data)`
   appends a client command on the leader, `ReadIndex(ctx)` asks it to confirm
-  a read, and `Ready()` returns what to do next, in order: the term/vote and
-  log entries to persist, the messages to send, the committed entries to
-  apply and the confirmed reads. A restarted node is rebuilt from its
-  persisted term, vote and log. No goroutines, clocks or sockets, so the same
+  a read, `Compact(index, data)` replaces the log up to index with a snapshot,
+  and `Ready()` returns what to do next, in order: the snapshot, term/vote and
+  log entries to persist, the messages to send, the snapshot and committed
+  entries to apply and the confirmed reads. A restarted node is rebuilt from
+  its persisted snapshot, term, vote and log. No goroutines, clocks or sockets, so the same
   code runs in the simulator and behind a real transport.
 - `kv/` — the key-value store on top: a `Store` state machine (`GET`, `PUT`,
   `DELETE`) and a `Server` that turns client requests into proposals and
-  reads, and settles them as the node's `Ready` comes back.
+  reads, and settles them as the node's `Ready` comes back. It snapshots the
+  store every N applied entries.
 - `internal/sim/` — a simulated cluster: a seeded random source drives election
   timeouts, message delays (with a tail of very slow messages), drops,
   duplicates and tick phases; tests inject crashes, restarts and partitions.
@@ -37,7 +40,11 @@ come next.
     that has been applied anywhere,
   - leader completeness: a new leader already holds every applied entry,
   - state machine safety: nodes apply persisted entries in order, and no two
-    nodes ever apply different entries at the same index.
+    nodes ever apply different entries at the same index,
+  - snapshots only move forward, cover committed entries only, and every
+    snapshot taken at an index holds the same data (without clients: a digest
+    of exactly the committed entries up to it); entries a snapshot drops past
+    its index were never applied.
 - `internal/lincheck/` — a linearizability checker (Wing & Gong search with
   Lowe's memoization, as in Porcupine), checking a key-value history one key
   at a time. It is tested against a brute-force search over 20,000 random
@@ -74,6 +81,23 @@ with the seed and trace.
   confirms nothing. A deposed leader that still thinks it leads can't get
   that quorum, so it never serves a stale read.
 
+## Snapshots in brief
+
+- The application decides when to compact: the key-value server calls
+  `Node.Compact` with the store's encoding every N applied entries. The
+  encoding is canonical (sorted keys and clients), so replicas in the same
+  state produce the same bytes, and it carries the client sessions, so
+  exactly-once survives compaction.
+- A follower whose next entries the leader has compacted gets the whole
+  snapshot in a single InstallSnapshot message (no chunking: the demo's
+  state is small). If its log holds the snapshot's last entry it keeps what
+  follows; otherwise it drops its log. A snapshot within its commit index,
+  stale or duplicated, changes nothing.
+- An append from before a follower's snapshot is answered for the snapshot:
+  everything in it is committed, so it is in every later leader's log.
+- After a restart the store loads the snapshot and replays only the entries
+  after it.
+
 ## Tests
 
 ```sh
@@ -104,10 +128,18 @@ Scenarios, on 3- and 5-node clusters:
   lossy networks, heavy duplication, and the chaos schedule. At the end every
   operation must finish, the history must be linearizable and every replica
   must hold the same data.
+- **snapshots:** a follower that was down while the leader compacted past its
+  log catches up from the snapshot, regular compaction keeps every log under
+  the interval, chaos with compaction every 3 entries, and the key-value
+  scenarios again with compaction: chaos, and a follower cut off while
+  clients write. The tests check that snapshots were actually installed.
 
 Deliberately broken versions of the core and the store were each caught by
 the tests: commit rule, quorum size, consistency check, truncation, election
 restriction, restore, no-op and hint handling, and on the read and write
 path reads without ReadIndex, reads without a quorum or before the term's
 first commit, reads confirmed by stale answers, no duplicate detection and
-writes answered without checking their term.
+writes answered without checking their term, and for snapshots installing a
+covered snapshot, keeping a log that conflicts with it, wrong offsets and
+terms, a snapshot not handed out or not loaded, sessions left out of it, and
+writes the snapshot covers never answered.

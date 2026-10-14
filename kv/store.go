@@ -1,8 +1,11 @@
 package kv
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"maps"
+	"slices"
 
 	"github.com/Easlkad/quorum/raft"
 )
@@ -85,3 +88,77 @@ func (s *Store) done(client, seq uint64) (res Result, latest, ok bool) {
 
 // Data returns a copy of the key-value map.
 func (s *Store) Data() map[string]string { return maps.Clone(s.data) }
+
+// Snapshot encodes the store as of Applied: the number of keys, each key and
+// its value in key order, then the number of sessions and, in client order,
+// each client, its latest seq and that write's result (found flag, value).
+// Uvarints and length-prefixed strings throughout. The encoding has no
+// choices, so stores in the same state encode to the same bytes.
+func (s *Store) Snapshot() []byte {
+	var b []byte
+	b = binary.AppendUvarint(b, uint64(len(s.data)))
+	for _, k := range slices.Sorted(maps.Keys(s.data)) {
+		b = appendString(b, k)
+		b = appendString(b, s.data[k])
+	}
+	b = binary.AppendUvarint(b, uint64(len(s.sessions)))
+	for _, c := range slices.Sorted(maps.Keys(s.sessions)) {
+		ss := s.sessions[c]
+		b = binary.AppendUvarint(b, c)
+		b = binary.AppendUvarint(b, ss.seq)
+		found := uint64(0)
+		if ss.result.Found {
+			found = 1
+		}
+		b = binary.AppendUvarint(b, found)
+		b = appendString(b, ss.result.Value)
+	}
+	return b
+}
+
+var errCorruptSnapshot = errors.New("kv: malformed snapshot")
+
+// Restore replaces the store with snap, taken after applying snap.Index. On
+// error the store is unchanged.
+func (s *Store) Restore(snap raft.Snapshot) error {
+	r := reader{b: snap.Data, ok: true}
+	// Every key and session takes at least one byte, which bounds the
+	// counts before anything is allocated.
+	count := func() int {
+		n := r.uvarint()
+		if n > uint64(len(r.b)) {
+			r.ok = false
+			return 0
+		}
+		return int(n)
+	}
+	data := map[string]string{}
+	prevKey := ""
+	for i := range count() {
+		k := r.string()
+		if i > 0 && k <= prevKey {
+			r.ok = false // keys out of order or repeated
+		}
+		data[k], prevKey = r.string(), k
+	}
+	sessions := map[uint64]session{}
+	prevClient := uint64(0)
+	for i := range count() {
+		c := r.uvarint()
+		if i > 0 && c <= prevClient {
+			r.ok = false
+		}
+		ss := session{seq: r.uvarint()}
+		found := r.uvarint()
+		ss.result = Result{Found: found == 1, Value: r.string()}
+		if found > 1 {
+			r.ok = false
+		}
+		sessions[c], prevClient = ss, c
+	}
+	if !r.done() {
+		return fmt.Errorf("%w at index %d", errCorruptSnapshot, snap.Index)
+	}
+	s.data, s.sessions, s.applied = data, sessions, snap.Index
+	return nil
+}

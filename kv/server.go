@@ -2,6 +2,7 @@ package kv
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/Easlkad/quorum/raft"
@@ -23,6 +24,11 @@ type Server struct {
 	reads   []pendingRead
 	nextCtx uint64
 
+	// snapshotEvery is how many applied entries trigger a compaction;
+	// snapIndex is the index of the latest snapshot.
+	snapshotEvery uint64
+	snapIndex     uint64
+
 	replies []Reply
 }
 
@@ -37,11 +43,20 @@ type pendingRead struct {
 	term uint64
 }
 
-// NewServer returns a server for n with an empty store. The node must be
-// fresh: after a restart its committed entries are applied again from index
-// 1, which rebuilds the store.
-func NewServer(n *raft.Node) *Server {
-	return &Server{node: n, store: NewStore(), writes: map[uint64]pendingWrite{}}
+// NewServer returns a server for n. The node must be fresh: the store starts
+// from the snapshot n was restored from, and the committed entries after it
+// are applied again, which rebuilds the rest. With snapshotEvery > 0 the
+// server compacts the log whenever that many entries have been applied
+// since the latest snapshot.
+func NewServer(n *raft.Node, snapshotEvery uint64) (*Server, error) {
+	s := &Server{node: n, store: NewStore(), writes: map[uint64]pendingWrite{}, snapshotEvery: snapshotEvery}
+	if snap := n.Snapshot(); snap.Index > 0 {
+		if err := s.store.Restore(snap); err != nil {
+			return nil, err
+		}
+		s.snapIndex = snap.Index
+	}
+	return s, nil
 }
 
 // Store returns the server's state machine, for inspection.
@@ -90,6 +105,22 @@ func (s *Server) Handle(req Request) {
 // must pass through Apply, in order. An error means the log holds something
 // that is not a command.
 func (s *Server) Apply(rd raft.Ready) error {
+	if snap := rd.Snapshot; snap != nil && snap.Index > s.store.Applied() {
+		if err := s.store.Restore(*snap); err != nil {
+			return err
+		}
+		s.snapIndex = snap.Index
+		// Entries the snapshot covers are never applied one by one, so
+		// writes waiting for them cannot tell whether theirs made it.
+		// Retrying is safe: a write already applied is answered from its
+		// session.
+		for _, i := range slices.Sorted(maps.Keys(s.writes)) {
+			if i <= snap.Index {
+				s.reply(s.writes[i].req, Retry, raft.None, Result{})
+				delete(s.writes, i)
+			}
+		}
+	}
 	for _, e := range rd.CommittedEntries {
 		_, res, _, err := s.store.Apply(e)
 		if err != nil {
@@ -105,6 +136,12 @@ func (s *Server) Apply(rd raft.Ready) error {
 		} else {
 			s.reply(w.req, Retry, raft.None, Result{})
 		}
+	}
+	if s.snapshotEvery > 0 && s.store.Applied()-s.snapIndex >= s.snapshotEvery {
+		if err := s.node.Compact(s.store.Applied(), s.store.Snapshot()); err != nil {
+			return err
+		}
+		s.snapIndex = s.store.Applied()
 	}
 
 	// A read index is at most the commit index, and the store has just

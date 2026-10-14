@@ -146,8 +146,15 @@ func TestNoLeaderWithoutQuorum(t *testing.T) {
 // > 0 it also sends client proposals to whoever believes it leads.
 func chaos(t *testing.T, seed uint64, n, ticks int, proposeRate float64) *sim.Sim {
 	t.Helper()
-	s := sim.New(sim.Config{Seed: seed, Nodes: n, Network: simtest.ChaosNetwork})
-	r := rand.New(rand.NewPCG(seed, 7))
+	return chaosWith(t, sim.Config{Seed: seed, Nodes: n}, ticks, proposeRate)
+}
+
+// chaosWith is chaos on a cluster built from cfg, on the chaos network.
+func chaosWith(t *testing.T, cfg sim.Config, ticks int, proposeRate float64) *sim.Sim {
+	t.Helper()
+	cfg.Network = simtest.ChaosNetwork
+	s := sim.New(cfg)
+	r := rand.New(rand.NewPCG(cfg.Seed, 7))
 	var each func()
 	if proposeRate > 0 {
 		each = func() {
