@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>quorum · kill the leader</title>
+<meta name="description" content="A three-node Raft key-value store, live. Kill the leader or cut a node off and watch the cluster recover without losing a write.">
+<link rel="icon" href="{{asset "favicon.svg"}}">
+<link rel="stylesheet" href="{{asset "quorum.css"}}">
+<script src="{{asset "demo.js"}}" defer></script>
+</head>
+<body>
+<header class="wrap top"><a class="brand" href="/">quorum<span>/demo</span></a>
+<nav>{{with .SiteURL}}<a href="{{.}}/projects/quorum">about quorum</a>{{end}}</nav></header>
+<main class="wrap">
+<section class="intro">
+<h1>Three Raft nodes. Kill the leader.</h1>
+<p>Each node is a separate process with its own write-ahead log on disk, running Raft written from the paper. They elect a leader, and a write counts only once a majority has it on disk. <strong>Kill</strong> a node (SIGKILL, no shutdown) or <strong>cut it off</strong> from the others, then watch the rest elect a new leader and the lost node catch up when it returns. Nothing written is lost.</p>
+</section>
+
+{{with .Error}}<p class="note" data-kind="error" role="alert">{{.}}</p>{{end}}
+<p class="note" id="notice" role="status" hidden></p>
+
+<section class="card net" aria-label="Messages between the nodes">
+<svg id="net" viewBox="70 -10 460 345" role="img" aria-label="The cluster: who leads, and the messages the nodes send each other">
+<g id="edges">{{$n := len .Nodes}}{{range $i, $a := .Nodes}}{{range $j, $b := $.Nodes}}{{if lt $i $j}}<line x1="{{px $i $n}}" y1="{{py $i $n}}" x2="{{px $j $n}}" y2="{{py $j $n}}"/>{{end}}{{end}}{{end}}</g>
+<g id="flights"></g>
+<g id="vertices">{{range $i, $v := .Nodes}}<g class="vertex" data-node="{{$v.ID}}" data-role="{{role $v}}" data-x="{{px $i $n}}" data-y="{{py $i $n}}" transform="translate({{px $i $n}} {{py $i $n}})">
+<circle class="halo" r="54"/><circle class="body" r="44"/>
+<text class="name" y="-4">node {{$v.ID}}</text><text class="sub" y="16" data-field="sub">{{role $v}}{{if $v.Up}} · t{{$v.Status.Term}}{{end}}</text>
+</g>{{end}}</g>
+</svg>
+<ul class="legend" aria-label="Legend">
+<li><i class="dot app"></i>append (heartbeat if small)</li>
+<li><i class="dot resp"></i>reply</li>
+<li><i class="dot vote"></i>vote request / vote</li>
+<li><i class="dot snap"></i>snapshot</li>
+<li><i class="dot dropped"></i>dropped: cut off</li>
+</ul>
+</section>
+
+<p class="cooldown muted" id="cooldown" role="status" hidden></p>
+<section class="nodes" id="nodes">
+{{range .Nodes}}<article class="card node" data-node="{{.ID}}" data-role="{{role .}}">
+<header><h2>node {{.ID}}</h2><span class="badge" data-field="role">{{role .}}</span></header>
+<dl class="stats">
+<div><dt>term</dt><dd data-field="term">{{.Status.Term}}</dd></div>
+<div><dt>log</dt><dd data-field="last">{{.Status.LastIndex}}</dd></div>
+<div><dt>commit</dt><dd data-field="commit">{{.Status.Commit}}</dd></div>
+<div><dt>applied</dt><dd data-field="applied">{{.Status.Applied}}</dd></div>
+<div><dt>snap</dt><dd data-field="snapshot">{{.Status.Snapshot}}</dd></div>
+</dl>
+<p class="process muted" data-field="process">{{.Process.State}}</p>
+<table class="data"><caption class="sr">node {{.ID}}'s copy of the data</caption>
+{{$d := .Status.Data}}{{range $.Keys}}<tr data-key="{{.}}"><th scope="row">{{.}}</th><td>{{get $d .}}</td></tr>{{end}}
+</table>
+<div class="actions">
+<form method="post" action="/kill"><input type="hidden" name="node" value="{{.ID}}"><button class="button danger" data-chaos>Kill process</button></form>
+<form method="post" action="/isolate"><input type="hidden" name="node" value="{{.ID}}"><button class="button secondary" data-chaos>Cut off 15 s</button></form>
+</div>
+</article>{{end}}
+</section>
+
+<section class="card kv" aria-labelledby="kv-title">
+<h2 id="kv-title">Read and write</h2>
+<p class="muted">Writes go through the leader's log; reads are confirmed with a majority (ReadIndex), so you never read stale data, even from a leader that was just cut off.</p>
+<form id="kv" method="post" action="/write">
+<label>Key <select name="key">{{range .Keys}}<option>{{.}}</option>{{end}}</select></label>
+<label class="grow">Value <input name="value" maxlength="24" pattern="[a-z0-9 \-]{1,24}" autocomplete="off" placeholder="a–z, 0–9, space, dash" required></label>
+<button class="button">Write</button>
+<button class="button secondary" formaction="/read" formnovalidate>Read</button>
+</form>
+<p id="result" class="result" role="status"></p>
+</section>
+
+<section class="section">
+<h2>What happened</h2>
+<ol class="events" id="events">{{range .Events}}<li data-kind="{{.Kind}}"><time data-at="{{.At}}"></time>{{.Text}}</li>{{else}}<li class="muted">Nothing yet: try the buttons above.</li>{{end}}</ol>
+</section>
+
+<section class="section explain">
+<h2>What you are looking at</h2>
+<ul>
+<li><strong>Heartbeats.</strong> The leader sends every follower an append message a few times a second, empty when there is nothing new. Followers that stop hearing it wait a random 1–2 s, then ask for votes.</li>
+<li><strong>Elections.</strong> A candidate wins with a majority of votes, and a node only votes for a candidate whose log is at least as up to date as its own, so a new leader already holds every committed write.</li>
+<li><strong>Killing.</strong> SIGKILL leaves no time to clean up. On restart the node reads its write-ahead log and snapshot back from disk, rejoins as a follower and gets what it missed from the leader, as a snapshot if the leader has compacted that part of its log.</li>
+<li><strong>Cutting off.</strong> Every message to and from the node is dropped. A cut-off leader still believes it leads, but cannot commit writes or confirm reads without a majority; the others elect a new leader in a higher term, and the old one steps down once it hears of it. A cut-off follower keeps calling elections nobody hears, so its term climbs; when it returns, that higher term forces one more election. Production systems add a pre-vote round to avoid this; this one follows the original paper.</li>
+</ul>
+</section>
+</main>
+<footer class="wrap foot muted">Raft core, storage and transport written from scratch in Go, no Raft library. Buttons are shared by every visitor and rest 30 s after each use.</footer>
+</body>
+</html>

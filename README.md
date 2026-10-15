@@ -8,8 +8,8 @@ with a deterministic simulation.
 log, log compaction with snapshots and InstallSnapshot, and a key-value
 store with exactly-once writes and linearizable reads, checked for
 linearizability under faults. Nodes run as real processes that talk over
-HTTP and keep their state in a write-ahead log on disk. The live demo comes
-next.
+HTTP and keep their state in a write-ahead log on disk, and a demo page
+lets visitors kill the leader and watch the cluster recover.
 
 ## Layout
 
@@ -41,7 +41,18 @@ next.
   dropped like any lost packet. Clients use JSON over HTTP; the `Client` keeps
   a session, follows leader hints and resends a timed-out operation under the
   same number.
-- `cmd/quorum/` — the node binary.
+- `cmd/quorum/` — the node binary. `quorum supervise` runs a node as a child
+  process, restarts it whenever it exits and serves an admin API that kills
+  it with SIGKILL; the node stays down for a few seconds, then comes back
+  from its disk. A node can also be cut off from its peers for a while: it
+  drops every message to and from them but still answers clients.
+- `internal/demo/`, `cmd/quorumdemo/` — the public demo page. It polls every
+  node and supervisor four times a second and shows the cluster as a
+  drawing with every message the nodes send each other in flight, each
+  replica's copy of the data and a log of what happened. Visitors read and
+  write six fixed keys, and kill or cut off a node; those two buttons are
+  shared by everyone and rest 30 s after each use. `scripts/dev.sh` runs it
+  all locally on http://localhost:8086.
 - `internal/sim/` — a simulated cluster: a seeded random source drives election
   timeouts, message delays (with a tail of very slow messages), drops,
   duplicates and tick phases; tests inject crashes, restarts and partitions.
@@ -119,7 +130,7 @@ with the seed and trace.
 
 ```sh
 go test ./...                                  # all scenarios, 100–300 seeds each
-go test -race ./cluster ./cmd/... ./storage    # real nodes; -race needs cgo
+go test -race ./cluster ./cmd/... ./storage ./internal/demo  # real nodes; -race needs cgo
 QUORUM_SEEDS=1000 go test ./kv/ ./raft/        # more seeds
 QUORUM_SEED=94 go test -run Chaos -v ./raft/   # replay one seed
 ```
@@ -163,6 +174,13 @@ Scenarios, on 3- and 5-node clusters:
   times: the history must be linearizable. And three real processes: the
   leader is killed with SIGKILL, another takes over with every write intact,
   and the dead one restarts from its disk and catches up.
+- **supervisor and demo:** a supervised node is killed, refused a second kill
+  while down, reported killed with a restart time and comes back with its
+  data; a cut-off leader is replaced and its messages show up as dropped. The
+  demo runs against three real in-process nodes: writes reach every replica
+  in its view, bad keys, values and cross-origin posts are refused, kills and
+  cuts share one cooldown that a refused kill does not start, and the log
+  follows a node from going down through its restart to catching up.
 
 Deliberately broken versions of the core and the store were each caught by
 the tests: commit rule, quorum size, consistency check, truncation, election
