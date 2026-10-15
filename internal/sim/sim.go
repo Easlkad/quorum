@@ -18,11 +18,14 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math/rand/v2"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/Easlkad/quorum/internal/lincheck"
 	"github.com/Easlkad/quorum/kv"
 	"github.com/Easlkad/quorum/raft"
+	"github.com/Easlkad/quorum/storage"
 )
 
 // Network describes how messages travel. Delays are in steps.
@@ -52,6 +55,10 @@ type Config struct {
 	// time that many entries have been applied since its latest snapshot.
 	// Without clients the snapshot holds a digest of the applied entries.
 	SnapshotEvery int
+	// StorageDir, when set, has every node also persist to a storage.Storage
+	// in a directory of its own under it, unsynced. A restarted node boots
+	// from what that storage reads back, which must match the simulated disk.
+	StorageDir string
 
 	// Clients, when positive, runs that many key-value clients; every node
 	// then serves a kv.Server, and its log may only hold kv commands.
@@ -141,7 +148,8 @@ type node struct {
 	r       *raft.Node // nil while crashed
 	kv      *kv.Server // with clients only
 	disk    raft.Restore
-	applied uint64 // last index the node's state machine reflects
+	store   *storage.Storage // with StorageDir only, nil while crashed
+	applied uint64           // last index the node's state machine reflects
 	// digest is the state machine without clients: a hash chained over
 	// the entries applied, so equal digests mean equal histories.
 	digest uint64
@@ -216,6 +224,18 @@ func (s *Sim) checkNetwork(nw Network) {
 
 // start boots n from its disk with a fresh random source and tick phase.
 func (s *Sim) start(n *node) {
+	if s.cfg.StorageDir != "" {
+		st, restore, err := storage.Open(filepath.Join(s.cfg.StorageDir, fmt.Sprintf("node-%d", n.id)), storage.Options{NoSync: true})
+		switch {
+		case err != nil:
+			s.fail("node %d: %v", n.id, err)
+		case !sameRestore(restore, n.disk):
+			st.Close()
+			s.fail("node %d read back %s from storage, simulated disk holds %s", n.id, describeRestore(restore), describeRestore(n.disk))
+		default:
+			n.store, n.disk = st, restore
+		}
+	}
 	r, err := raft.New(raft.Config{
 		ID:               n.id,
 		Peers:            s.peers,
@@ -367,6 +387,10 @@ func (s *Sim) Crash(id raft.ID) {
 		return
 	}
 	n.r = nil
+	if n.store != nil {
+		n.store.Close()
+		n.store = nil
+	}
 	s.record(Event{Kind: EvCrash, Node: id})
 }
 
@@ -379,6 +403,17 @@ func (s *Sim) Restart(id raft.ID) {
 	}
 	s.start(n)
 	s.record(Event{Kind: EvRestart, Node: id, Status: n.last})
+}
+
+// Close releases the nodes' storage files, if any. The simulation cannot run
+// afterwards.
+func (s *Sim) Close() {
+	for _, n := range s.nodes {
+		if n.store != nil {
+			n.store.Close()
+			n.store = nil
+		}
+	}
 }
 
 // Partition splits the network: nodes talk only to nodes in the same group.
@@ -514,6 +549,11 @@ func (s *Sim) process(n *node) {
 	}
 	if len(rd.Entries) > 0 {
 		s.persistEntries(n, rd.Entries)
+	}
+	if n.store != nil {
+		if err := n.store.Save(rd); err != nil {
+			s.fail("node %d: %v", n.id, err)
+		}
 	}
 	for _, m := range rd.Messages {
 		s.send(m)
@@ -696,6 +736,19 @@ func decodeDigest(b []byte) uint64 {
 
 func sameEntry(a, b raft.Entry) bool {
 	return a.Index == b.Index && a.Term == b.Term && bytes.Equal(a.Data, b.Data)
+}
+
+func sameRestore(a, b raft.Restore) bool {
+	return a.HardState == b.HardState &&
+		a.Snapshot.Index == b.Snapshot.Index && a.Snapshot.Term == b.Snapshot.Term &&
+		bytes.Equal(a.Snapshot.Data, b.Snapshot.Data) &&
+		slices.EqualFunc(a.Entries, b.Entries, sameEntry)
+}
+
+func describeRestore(r raft.Restore) string {
+	last := r.Snapshot.Index + uint64(len(r.Entries))
+	return fmt.Sprintf("term %d vote %d snapshot %d/t%d (%d bytes) log %d..%d",
+		r.HardState.Term, r.HardState.Vote, r.Snapshot.Index, r.Snapshot.Term, len(r.Snapshot.Data), r.Snapshot.Index+1, last)
 }
 
 func (s *Sim) send(m raft.Message) { s.transmit(envelope{m: m}) }
