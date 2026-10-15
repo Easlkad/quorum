@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -198,4 +200,114 @@ func TestParsePeers(t *testing.T) {
 			t.Errorf("parsePeers(%q) succeeded", bad)
 		}
 	}
+}
+
+// The supervisor kills its node on request, keeps it down for the kill
+// delay and starts it again from its disk.
+func TestSupervisorKillAndRestart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts processes")
+	}
+	dir := t.TempDir()
+	addrs := freeAddrs(t, 2)
+	node, admin := "http://"+addrs[0], "http://"+addrs[1]
+	log, err := os.Create(filepath.Join(dir, "supervisor.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { log.Close() })
+	p := &proc{t: t, log: log, args: []string{
+		"supervise", "-admin", addrs[1], "-kill-delay", "300ms", "--", "-test.run=^$", "--",
+		"-id", "1", "-peers", "1=" + node, "-listen", addrs[0], "-data", filepath.Join(dir, "data"), "-tick", "20ms",
+	}}
+	p.start()
+	var pids []int
+	t.Cleanup(func() {
+		p.kill()
+		// Killing the supervisor leaves its child running on Windows.
+		for _, pid := range pids {
+			if child, err := os.FindProcess(pid); err == nil {
+				child.Kill()
+			}
+		}
+	})
+	defer func() {
+		if t.Failed() {
+			b, _ := os.ReadFile(filepath.Join(dir, "supervisor.log"))
+			t.Logf("log:\n%s", b)
+		}
+	}()
+
+	process := func() cluster.ProcessStatus {
+		var st cluster.ProcessStatus
+		if code := call(t, admin, http.MethodGet, "/process", "secret", &st); code != http.StatusOK {
+			return cluster.ProcessStatus{}
+		}
+		return st
+	}
+	waitProcess := func(what string, ok func(cluster.ProcessStatus) bool) cluster.ProcessStatus {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if st := process(); ok(st) {
+				return st
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("supervisor: %s: last %+v", what, process())
+		return cluster.ProcessStatus{}
+	}
+
+	first := waitProcess("node never ran", func(st cluster.ProcessStatus) bool { return st.State == "running" })
+	pids = append(pids, first.PID)
+	cl := cluster.NewClient(map[raft.ID]string{1: node}, "secret")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := cl.Do(ctx, kv.Op{Kind: kv.Put, Key: "k", Value: "kept"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if code := call(t, admin, http.MethodPost, "/kill", "", nil); code != http.StatusUnauthorized {
+		t.Fatalf("kill without token: %d", code)
+	}
+	if code := call(t, admin, http.MethodGet, "/healthz", "", nil); code != http.StatusOK {
+		t.Fatalf("healthz: %d", code)
+	}
+	if code := call(t, admin, http.MethodPost, "/kill", "secret", nil); code != http.StatusNoContent {
+		t.Fatalf("kill: %d", code)
+	}
+	if code := call(t, admin, http.MethodPost, "/kill", "secret", nil); code != http.StatusConflict {
+		t.Fatalf("second kill: %d", code)
+	}
+	down := waitProcess("node not reported killed", func(st cluster.ProcessStatus) bool { return st.State == "killed" })
+	if down.RestartAt <= down.Since {
+		t.Fatalf("killed node has no restart time: %+v", down)
+	}
+	back := waitProcess("node not restarted", func(st cluster.ProcessStatus) bool { return st.State == "running" && st.Restarts == 1 })
+	pids = append(pids, back.PID)
+	if back.PID == first.PID {
+		t.Fatalf("same PID %d after restart", back.PID)
+	}
+	res, err := cl.Do(ctx, kv.Op{Kind: kv.Get, Key: "k"})
+	if err != nil || res.Value != "kept" {
+		t.Fatalf("after restart k = %+v, %v", res, err)
+	}
+}
+
+// call sends a request and decodes a 200 answer into out, if not nil.
+func call(t *testing.T, base, method, path, token string, out any) int {
+	t.Helper()
+	req, _ := http.NewRequest(method, base+path, nil)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	if out != nil && resp.StatusCode == http.StatusOK {
+		json.NewDecoder(resp.Body).Decode(out)
+	}
+	return resp.StatusCode
 }

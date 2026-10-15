@@ -109,6 +109,20 @@ func (c *Client) Status(ctx context.Context, id raft.ID) (Status, error) {
 	return st, err
 }
 
+// StatusSince fetches a node's status with the messages it sent after
+// message seq.
+func (c *Client) StatusSince(ctx context.Context, id raft.ID, seq uint64) (StatusReply, error) {
+	var st StatusReply
+	err := c.request(ctx, id, http.MethodGet, fmt.Sprintf("/status?since=%d", seq), nil, &st)
+	return st, err
+}
+
+// Isolate cuts a node off from its peers for d; zero heals it.
+func (c *Client) Isolate(ctx context.Context, id raft.ID, d time.Duration) error {
+	body, _ := json.Marshal(map[string]float64{"seconds": d.Seconds()})
+	return c.request(ctx, id, http.MethodPost, "/admin/isolate", bytes.NewReader(body), nil)
+}
+
 func (c *Client) request(ctx context.Context, id raft.ID, method, path string, body *bytes.Reader, out any) error {
 	url, ok := c.nodes[id]
 	if !ok {
@@ -131,7 +145,10 @@ func (c *Client) request(ctx context.Context, id raft.ID, method, path string, b
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	switch {
+	case out == nil && resp.StatusCode == http.StatusNoContent:
+		return nil
+	case out == nil || resp.StatusCode != http.StatusOK:
 		return fmt.Errorf("cluster: node %d: %s", id, resp.Status)
 	}
 	return json.NewDecoder(resp.Body).Decode(out)

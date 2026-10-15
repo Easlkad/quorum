@@ -281,3 +281,74 @@ func TestRejectsBadRequests(t *testing.T) {
 		}
 	}
 }
+
+// A leader cut off from its peers is replaced; its own messages are marked
+// dropped meanwhile, and once healed it follows the new leader and catches
+// up, its copy of the data included.
+func TestIsolateLeader(t *testing.T) {
+	c := newTestCluster(t, 3)
+	cl := NewClient(c.peers, testToken)
+	ctx := context.Background()
+	old := c.leader()
+	term := c.node(old).Status().Term
+	if err := cl.Isolate(ctx, old, 500*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := cl.StatusSince(ctx, old, 0); err != nil || st.IsolatedMs <= 0 {
+		t.Fatalf("isolated node reports %+v, %v", st.Status, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var lead raft.ID
+	for lead == raft.None && time.Now().Before(deadline) {
+		for id := range c.peers {
+			if st := c.node(id).Status(); id != old && st.State == "leader" && st.Term > term {
+				lead = id
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if lead == raft.None {
+		t.Fatal("no new leader while the old one is cut off")
+	}
+	if _, err := cl.Do(ctx, kv.Op{Kind: kv.Put, Key: "k", Value: "v"}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := cl.StatusSince(ctx, old, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropped := 0
+	for _, m := range st.Messages {
+		if m.Dropped {
+			dropped++
+		}
+	}
+	if dropped == 0 {
+		t.Fatalf("isolated node sent %d messages, none marked dropped", len(st.Messages))
+	}
+	c.converged()
+	if got := c.node(old).Status(); got.State != "follower" || got.Lead != c.leader() || got.Data["k"] != "v" {
+		t.Fatalf("healed node: %+v", got)
+	}
+}
+
+func TestTraceSince(t *testing.T) {
+	var tr trace
+	for i := range 600 {
+		tr.add(raft.Message{Type: raft.MsgApp, To: raft.ID(i%2 + 2), Term: 1}, false)
+	}
+	all, next := tr.since(0)
+	if next != 600 || len(all) != traceLen || all[0].Seq != 600-traceLen+1 || all[len(all)-1].Seq != 600 {
+		t.Fatalf("since(0): %d messages, %d..%d, next %d", len(all), all[0].Seq, all[len(all)-1].Seq, next)
+	}
+	if got, _ := tr.since(590); len(got) != 10 || got[0].Seq != 591 {
+		t.Fatalf("since(590): %d messages from %d", len(got), got[0].Seq)
+	}
+	if got, _ := tr.since(600); len(got) != 0 {
+		t.Fatalf("since(600): %d messages", len(got))
+	}
+	// A cursor past the end belongs to an earlier run of the node.
+	if got, _ := tr.since(5000); len(got) != traceLen {
+		t.Fatalf("since(5000): %d messages", len(got))
+	}
+}

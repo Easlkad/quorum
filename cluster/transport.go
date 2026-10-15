@@ -111,11 +111,12 @@ func setToken(req *http.Request, token string) {
 	}
 }
 
-func (n *Node) authorize(h http.Handler) http.Handler {
-	if n.cfg.Token == "" {
+// requireToken refuses requests that do not carry token, unless it is empty.
+func requireToken(token string, h http.Handler) http.Handler {
+	if token == "" {
 		return h
 	}
-	want := []byte("Bearer " + n.cfg.Token)
+	want := []byte("Bearer " + token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -131,7 +132,9 @@ func (n *Node) handleRaft(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad messages", http.StatusBadRequest)
 		return
 	}
-	n.receive(ms)
+	if !n.isolated() {
+		n.receive(ms)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -196,10 +199,6 @@ func (n *Node) handleKV(w http.ResponseWriter, r *http.Request) {
 		out = KVReply{Status: rep.Status.String(), Leader: rep.Leader, Value: rep.Result.Value, Found: rep.Result.Found}
 	}
 	writeJSON(w, out)
-}
-
-func (n *Node) handleStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, n.Status())
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

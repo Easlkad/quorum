@@ -86,9 +86,14 @@ type Node struct {
 	// Owned by the loop.
 	waiting map[[2]uint64][]chan kv.Reply
 	role    raft.Status
+	data    map[string]string // copy of the store's data as of dataAt
+	dataAt  uint64
 
-	status atomic.Pointer[Status]
-	once   sync.Once
+	status        atomic.Pointer[Status]
+	trace         trace
+	isolatedUntil atomic.Int64 // Unix nanoseconds
+	started       time.Time
+	once          sync.Once
 }
 
 type request struct {
@@ -107,7 +112,17 @@ type Status struct {
 	Applied   uint64  `json:"applied"`
 	Snapshot  uint64  `json:"snapshot"`
 	Keys      int     `json:"keys"`
+	// Data is this replica's copy of the store when it holds at most
+	// MaxStatusKeys keys: what it has applied, not a linearizable read.
+	Data map[string]string `json:"data,omitempty"`
+	// Started is when the node started, in Unix milliseconds.
+	Started int64 `json:"started"`
+	// IsolatedMs is how much longer the node stays cut off, if it is.
+	IsolatedMs int64 `json:"isolatedMs,omitempty"`
 }
+
+// MaxStatusKeys is the most keys Status lists.
+const MaxStatusKeys = 32
 
 // Start opens the node's storage, restores it and starts its loop.
 func Start(cfg Config) (*Node, error) {
@@ -148,6 +163,7 @@ func Start(cfg Config) (*Node, error) {
 				stop:     make(chan struct{}),
 				done:     make(chan struct{}),
 				waiting:  map[[2]uint64][]chan kv.Reply{},
+				started:  time.Now(),
 			}
 			for _, id := range ids {
 				if id != cfg.ID {
@@ -277,8 +293,12 @@ func (n *Node) process() error {
 		if err := n.store.Save(rd); err != nil {
 			return err
 		}
+		cut := n.isolated()
 		for _, m := range rd.Messages {
-			n.peers[m.To].send(m)
+			n.trace.add(m, cut)
+			if !cut {
+				n.peers[m.To].send(m)
+			}
 		}
 		if err := n.kv.Apply(rd); err != nil {
 			return err
@@ -308,19 +328,29 @@ func (n *Node) publish() {
 		n.role = st
 	}
 	store := n.kv.Store()
+	if n.data == nil || store.Applied() != n.dataAt {
+		// Published statuses share the map, so it is replaced, never
+		// modified.
+		n.data, n.dataAt = map[string]string{}, store.Applied()
+		if store.Len() <= MaxStatusKeys {
+			n.data = store.Data()
+		}
+	}
 	n.status.Store(&Status{
 		ID: st.ID, State: st.State.String(), Term: st.Term, Lead: st.Lead,
 		LastIndex: st.LastIndex, Commit: st.Commit, Applied: store.Applied(),
-		Snapshot: st.Snapshot, Keys: store.Len(),
+		Snapshot: st.Snapshot, Keys: store.Len(), Data: n.data, Started: n.started.UnixMilli(),
 	})
 }
 
 // Handler serves the node's HTTP API: POST /raft for peers, POST /kv for
-// clients, GET /status for monitoring.
+// clients, GET /status for monitoring and POST /admin/isolate to cut the
+// node off from its peers for a while.
 func (n *Node) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /raft", n.handleRaft)
 	mux.HandleFunc("POST /kv", n.handleKV)
 	mux.HandleFunc("GET /status", n.handleStatus)
-	return n.authorize(mux)
+	mux.HandleFunc("POST /admin/isolate", n.handleIsolate)
+	return requireToken(n.cfg.Token, mux)
 }

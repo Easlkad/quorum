@@ -2,7 +2,12 @@
 //
 //	quorum -id 1 -peers 1=http://node1:8080,2=http://node2:8080,3=http://node3:8080 -data /data
 //
-// Peers authenticate with the shared token in QUORUM_TOKEN.
+// Peers authenticate with the shared token in QUORUM_TOKEN. Under
+//
+//	quorum supervise -admin :8081 -- -id 1 ...
+//
+// it runs the node as a child process, restarts it whenever it exits and
+// serves an admin API, behind the same token, that kills it.
 package main
 
 import (
@@ -24,6 +29,10 @@ import (
 )
 
 func main() {
+	run := run
+	if len(os.Args) > 1 && os.Args[1] == "supervise" {
+		run = func() error { return supervise(os.Args[2:]) }
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "quorum:", err)
 		os.Exit(1)
@@ -108,4 +117,48 @@ func parsePeers(s string) (map[raft.ID]string, error) {
 		return nil, errors.New("-peers is required")
 	}
 	return peers, nil
+}
+
+// supervise runs a node as a child process and serves the admin API that
+// kills it: quorum supervise [-admin addr] [-kill-delay d] -- node flags...
+func supervise(args []string) error {
+	fs := flag.NewFlagSet("quorum supervise", flag.ContinueOnError)
+	admin := fs.String("admin", ":8081", "address to serve the admin API on")
+	delay := fs.Duration("kill-delay", 8*time.Second, "how long a killed node stays down")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() == 0 {
+		return errors.New("supervise: node flags expected after --")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil)).With("supervisor", true)
+	sup := &cluster.Supervisor{Command: exe, Args: fs.Args(), KillDelay: *delay, Logger: logger}
+	srv := &http.Server{
+		Addr:              *admin,
+		Handler:           sup.Handler(os.Getenv("QUORUM_TOKEN")),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	served := make(chan error, 1)
+	go func() { served <- srv.ListenAndServe() }()
+	done := make(chan struct{})
+	go func() { sup.Run(ctx); close(done) }()
+	select {
+	case err = <-served:
+		stop()
+	case <-done:
+		err = nil
+	}
+	<-done
+	shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srv.Shutdown(shut)
+	return err
 }
