@@ -89,6 +89,9 @@ func (s *Store) done(client, seq uint64) (res Result, latest, ok bool) {
 // Data returns a copy of the key-value map.
 func (s *Store) Data() map[string]string { return maps.Clone(s.data) }
 
+// Len returns the number of keys.
+func (s *Store) Len() int { return len(s.data) }
+
 // Snapshot encodes the store as of Applied: the number of keys, each key and
 // its value in key order, then the number of sessions and, in client order,
 // each client, its latest seq and that write's result (found flag, value).

@@ -1,0 +1,138 @@
+package cluster
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/Easlkad/quorum/kv"
+	"github.com/Easlkad/quorum/raft"
+)
+
+// Client talks to a cluster over HTTP. It keeps one session: operations are
+// numbered and a timed-out operation is resent under the same number until
+// some node answers, so each write takes effect once. Operations run one at
+// a time; a Client is safe for concurrent use but serializes them.
+type Client struct {
+	nodes map[raft.ID]string
+	ids   []raft.ID
+	token string
+	http  *http.Client
+
+	mu     sync.Mutex
+	id     uint64
+	seq    uint64
+	leader raft.ID
+}
+
+// NewClient returns a client with a random session ID.
+func NewClient(nodes map[raft.ID]string, token string) *Client {
+	c := &Client{nodes: nodes, token: token, id: rand.Uint64()>>1 + 1,
+		http: &http.Client{Timeout: requestTimeout + time.Second}}
+	for id := range nodes {
+		c.ids = append(c.ids, id)
+	}
+	slices.Sort(c.ids)
+	c.leader = c.ids[rand.IntN(len(c.ids))]
+	return c
+}
+
+// Leader returns the node that answered last, the client's guess at the
+// leader.
+func (c *Client) Leader() raft.ID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.leader
+}
+
+// Do runs op against the cluster, trying nodes until one serves it or ctx
+// ends. If ctx ends, a write may or may not have taken effect.
+func (c *Client) Do(ctx context.Context, op kv.Op) (kv.Result, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.seq++
+	req := KVRequest{Client: c.id, Seq: c.seq, Op: op.Kind.String(), Key: op.Key, Value: op.Value}
+	target := c.leader
+	for {
+		rep, err := c.call(ctx, target, req)
+		if ctx.Err() != nil {
+			return kv.Result{}, ctx.Err()
+		}
+		var pause time.Duration
+		switch {
+		case err != nil:
+			// Down, unreachable or refusing: try the next node.
+			target, pause = c.next(target), 50*time.Millisecond
+		case rep.Status == kv.OK.String():
+			c.leader = target
+			return kv.Result{Value: rep.Value, Found: rep.Found}, nil
+		case rep.Status == kv.NotLeader.String() && rep.Leader != raft.None && rep.Leader != target:
+			target = rep.Leader
+		case rep.Status == kv.Retry.String():
+		default:
+			// No leader known, or the request did not settle: an election
+			// may be under way.
+			target, pause = c.next(target), 100*time.Millisecond
+		}
+		if pause > 0 {
+			select {
+			case <-time.After(pause):
+			case <-ctx.Done():
+				return kv.Result{}, ctx.Err()
+			}
+		}
+	}
+}
+
+func (c *Client) next(id raft.ID) raft.ID {
+	i := slices.Index(c.ids, id)
+	return c.ids[(i+1)%len(c.ids)]
+}
+
+func (c *Client) call(ctx context.Context, id raft.ID, in KVRequest) (KVReply, error) {
+	body, _ := json.Marshal(in)
+	var out KVReply
+	err := c.request(ctx, id, http.MethodPost, "/kv", bytes.NewReader(body), &out)
+	return out, err
+}
+
+// Status fetches a node's status.
+func (c *Client) Status(ctx context.Context, id raft.ID) (Status, error) {
+	var st Status
+	err := c.request(ctx, id, http.MethodGet, "/status", nil, &st)
+	return st, err
+}
+
+func (c *Client) request(ctx context.Context, id raft.ID, method, path string, body *bytes.Reader, out any) error {
+	url, ok := c.nodes[id]
+	if !ok {
+		return fmt.Errorf("cluster: no node %d", id)
+	}
+	var req *http.Request
+	var err error
+	if body != nil {
+		req, err = http.NewRequestWithContext(ctx, method, url+path, body)
+	} else {
+		req, err = http.NewRequestWithContext(ctx, method, url+path, nil)
+	}
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	setToken(req, c.token)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("cluster: node %d: %s", id, resp.Status)
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}

@@ -7,7 +7,8 @@ with a deterministic simulation.
 **Status:** leader election, log replication, crash recovery from a persisted
 log, log compaction with snapshots and InstallSnapshot, and a key-value
 store with exactly-once writes and linearizable reads, checked for
-linearizability under faults. The network transport and the live demo come
+linearizability under faults. Nodes run as real processes that talk over
+HTTP and keep their state in a write-ahead log on disk. The live demo comes
 next.
 
 ## Layout
@@ -25,6 +26,22 @@ next.
   `DELETE`) and a `Server` that turns client requests into proposals and
   reads, and settles them as the node's `Ready` comes back. It snapshots the
   store every N applied entries.
+- `storage/` — durable state on disk: an append-only write-ahead log of
+  checksummed records (term and vote, log entries) synced once per `Ready`,
+  and the latest snapshot in a file of its own, replaced atomically (temporary
+  file, sync, rename), after which the log is rewritten to hold only what
+  follows. On open it cuts off a torn tail, finishes a compaction that a crash
+  interrupted between the two renames, and refuses anything else that is
+  damaged.
+- `cluster/` — a real cluster member: one goroutine owns the `Node` and its
+  key-value server and drives them from a ticker, from peers' messages and
+  from client requests, persisting each `Ready` before its messages leave.
+  Peers exchange one-way messages, batched and gob-encoded, over HTTP with a
+  shared token; a slow or dead peer never blocks the loop, its messages are
+  dropped like any lost packet. Clients use JSON over HTTP; the `Client` keeps
+  a session, follows leader hints and resends a timed-out operation under the
+  same number.
+- `cmd/quorum/` — the node binary.
 - `internal/sim/` — a simulated cluster: a seeded random source drives election
   timeouts, message delays (with a tail of very slow messages), drops,
   duplicates and tick phases; tests inject crashes, restarts and partitions.
@@ -102,6 +119,7 @@ with the seed and trace.
 
 ```sh
 go test ./...                                  # all scenarios, 100–300 seeds each
+go test -race ./cluster ./cmd/... ./storage    # real nodes; -race needs cgo
 QUORUM_SEEDS=1000 go test ./kv/ ./raft/        # more seeds
 QUORUM_SEED=94 go test -run Chaos -v ./raft/   # replay one seed
 ```
@@ -133,6 +151,18 @@ Scenarios, on 3- and 5-node clusters:
   the interval, chaos with compaction every 3 entries, and the key-value
   scenarios again with compaction: chaos, and a follower cut off while
   clients write. The tests check that snapshots were actually installed.
+- **storage:** a crash cut at every byte of a log (with and without zeros
+  after it) reopens to the last whole record and keeps working; a damaged
+  record before the end or a damaged snapshot is reported; a crash between
+  the snapshot and the log rewrite is repaired. The simulator can also
+  persist through real storage and restart nodes from what it reads back,
+  which must equal its model of the disk; the key-value chaos scenario runs
+  that way.
+- **real nodes:** three in-process nodes behind real HTTP servers, with four
+  clients reading and writing while the leader is stopped and restarted five
+  times: the history must be linearizable. And three real processes: the
+  leader is killed with SIGKILL, another takes over with every write intact,
+  and the dead one restarts from its disk and catches up.
 
 Deliberately broken versions of the core and the store were each caught by
 the tests: commit rule, quorum size, consistency check, truncation, election
