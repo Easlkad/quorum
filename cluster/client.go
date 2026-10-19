@@ -34,10 +34,21 @@ type Client struct {
 	leader raft.ID
 }
 
+// transport is what every Client sends with. It keeps as many idle
+// connections to a node as sessions are likely to call it at once; the
+// default keeps two, so a pool of sessions under load would open a
+// connection per call and leave the closed ones in TIME_WAIT until the
+// machine runs out of ports.
+var transport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConnsPerHost = 64
+	return t
+}()
+
 // NewClient returns a client with a random session ID.
 func NewClient(nodes map[raft.ID]string, token string) *Client {
 	c := &Client{nodes: nodes, token: token, id: rand.Uint64()>>1 + 1,
-		http: &http.Client{Timeout: requestTimeout + time.Second}}
+		http: &http.Client{Transport: transport, Timeout: requestTimeout + time.Second}}
 	for id := range nodes {
 		c.ids = append(c.ids, id)
 	}
@@ -159,7 +170,11 @@ func (c *Client) request(ctx context.Context, id raft.ID, method, path string, b
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		// Read to the end, so the connection is reused.
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+	}()
 	switch {
 	case out == nil && resp.StatusCode == http.StatusNoContent:
 		return nil
