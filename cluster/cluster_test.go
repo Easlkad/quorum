@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/Easlkad/quorum/internal/lincheck"
 	"github.com/Easlkad/quorum/kv"
+	"github.com/Easlkad/quorum/ledger"
 	"github.com/Easlkad/quorum/raft"
 )
 
@@ -263,6 +265,10 @@ func TestRejectsBadRequests(t *testing.T) {
 		"long key":    {testToken, "/kv", fmt.Sprintf(`{"client":1,"seq":1,"op":"get","key":"%065d"}`, 0), http.StatusBadRequest},
 		"get value":   {testToken, "/kv", `{"client":1,"seq":1,"op":"get","key":"k","value":"v"}`, http.StatusBadRequest},
 		"no session":  {testToken, "/kv", `{"op":"get","key":"k"}`, http.StatusBadRequest},
+		"rsm garbage": {testToken, "/rsm", `{"client":1,"seq":1,"cmd":"AA=="}`, http.StatusBadRequest},
+		"rsm no cmd":  {testToken, "/rsm", `{"client":1,"seq":1}`, http.StatusBadRequest},
+		"rsm kind":    {testToken, "/rsm", fmt.Sprintf(`{"client":1,"seq":1,"read":true,"cmd":%q}`, kv.EncodeOp(kv.Op{Kind: kv.Put, Key: "k"})), http.StatusBadRequest},
+		"rsm long":    {testToken, "/rsm", fmt.Sprintf(`{"client":1,"seq":1,"cmd":"%s"}`, strings.Repeat("A", 4*MaxCommand)), http.StatusBadRequest},
 		"bad raft":    {testToken, "/raft", `not gob`, http.StatusBadRequest},
 	} {
 		method := http.MethodPost
@@ -279,6 +285,54 @@ func TestRejectsBadRequests(t *testing.T) {
 		if resp.StatusCode != tc.want {
 			t.Errorf("%s: status %d, want %d", name, resp.StatusCode, tc.want)
 		}
+	}
+	// A client gives up at once on a command the service refuses.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := NewClient(c.peers, testToken).Call(ctx, false, []byte{9}); !errors.Is(err, ErrRejected) {
+		t.Fatalf("Call(garbage) = %v, want ErrRejected", err)
+	}
+}
+
+// A node of another service runs its own machine behind POST /rsm and has
+// no key-value API.
+func TestOtherService(t *testing.T) {
+	dir := t.TempDir()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := "http://" + l.Addr().String()
+	n, err := Start(Config{ID: 1, Peers: map[raft.ID]string{1: url}, Dir: dir, Service: Ledger,
+		Tick: 10 * time.Millisecond, NoSync: true, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Stop()
+	srv := &http.Server{Handler: n.Handler()}
+	go srv.Serve(l)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cl := NewClient(map[raft.ID]string{1: url}, "")
+	res, err := cl.Call(ctx, false, ledger.EncodeEvents(ledger.Event{Kind: ledger.CreateAccount, Account: ledger.Account{ID: "a"}}))
+	if err != nil || !ledger.Succeeded(ledger.DecodeCodes(res)) {
+		t.Fatalf("create account: %v, %v", ledger.DecodeCodes(res), err)
+	}
+	if _, err := cl.Do(ctx, kv.Op{Kind: kv.Put, Key: "k", Value: "v"}); !errors.Is(err, ErrRejected) {
+		t.Fatalf("key-value put on a ledger = %v, want ErrRejected", err)
+	}
+	resp, err := http.Post(url+"/kv", "application/json", strings.NewReader(`{"client":1,"seq":1,"op":"get","key":"k"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /kv on a ledger: %s", resp.Status)
+	}
+	if st := n.Status(); st.Service != "ledger" || st.Applied < 2 {
+		t.Fatalf("status %+v", st)
 	}
 }
 

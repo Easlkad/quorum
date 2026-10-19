@@ -6,7 +6,7 @@
 // are checked after every event; the first violation, or a panic inside a
 // node, stops the simulation and is returned by Step together with the seed.
 //
-// With Config.Clients set, every node also runs a kv.Server and simulated
+// With Config.Clients set, every node also runs an rsm.Server and simulated
 // clients send it requests over the same network, recording a history of
 // operations for a linearizability check.
 package sim
@@ -22,9 +22,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Easlkad/quorum/internal/lincheck"
-	"github.com/Easlkad/quorum/kv"
 	"github.com/Easlkad/quorum/raft"
+	"github.com/Easlkad/quorum/rsm"
 	"github.com/Easlkad/quorum/storage"
 )
 
@@ -60,9 +59,13 @@ type Config struct {
 	// from what that storage reads back, which must match the simulated disk.
 	StorageDir string
 
-	// Clients, when positive, runs that many key-value clients; every node
-	// then serves a kv.Server, and its log may only hold kv commands.
-	Clients       int
+	// Clients, when positive, runs that many clients; every node then
+	// serves an rsm.Server for Workload, and its log may only hold the
+	// workload's commands.
+	Clients int
+	// Workload is what the clients do: by default, key-value operations on
+	// Keys keys.
+	Workload      Workload
 	Keys          int // keys the clients use, 3
 	ClientTimeout int // ticks before a client resends to the next node, 20
 	ClientThink   int // most ticks a client idles between operations, 2
@@ -98,6 +101,9 @@ func (c *Config) defaults() {
 	}
 	if c.Keys == 0 {
 		c.Keys = 3
+	}
+	if c.Workload == nil {
+		c.Workload = KVWorkload{Keys: c.Keys}
 	}
 	if c.ClientTimeout == 0 {
 		c.ClientTimeout = 20
@@ -135,7 +141,7 @@ type Sim struct {
 
 	clients []*client
 	stopped bool // clients start no new operations
-	history []lincheck.KVOp
+	history []ClientOp
 	opClock int64   // orders history events
 	trace   []Event // ring buffer
 	events  int
@@ -145,8 +151,8 @@ type Sim struct {
 
 type node struct {
 	id      raft.ID
-	r       *raft.Node // nil while crashed
-	kv      *kv.Server // with clients only
+	r       *raft.Node  // nil while crashed
+	srv     *rsm.Server // with clients only
 	disk    raft.Restore
 	store   *storage.Storage // with StorageDir only, nil while crashed
 	applied uint64           // last index the node's state machine reflects
@@ -250,7 +256,7 @@ func (s *Sim) start(n *node) {
 	}
 	n.r = r
 	if s.cfg.Clients > 0 {
-		if n.kv, err = kv.NewServer(r, uint64(s.cfg.SnapshotEvery)); err != nil {
+		if n.srv, err = rsm.NewServer(r, s.cfg.Workload.Machine(), uint64(s.cfg.SnapshotEvery)); err != nil {
 			panic(err)
 		}
 	} else {
@@ -561,16 +567,16 @@ func (s *Sim) process(n *node) {
 	if snap := rd.Snapshot; snap != nil && snap.Index > n.applied {
 		s.installs++
 		n.applied = snap.Index
-		if n.kv == nil {
+		if n.srv == nil {
 			n.digest = decodeDigest(snap.Data)
 		}
 	}
 	s.apply(n, rd.CommittedEntries)
-	if n.kv != nil {
-		if err := n.kv.Apply(rd); err != nil {
+	if n.srv != nil {
+		if err := n.srv.Apply(rd); err != nil {
 			s.fail("node %d: %v", n.id, err)
 		}
-		for _, rep := range n.kv.Replies() {
+		for _, rep := range n.srv.Replies() {
 			s.transmit(envelope{rep: &rep, node: n.id})
 		}
 	} else if every := uint64(s.cfg.SnapshotEvery); every > 0 && n.applied-n.r.Status().Snapshot >= every {
@@ -601,7 +607,7 @@ func (s *Sim) persistSnapshot(n *node, snap raft.Snapshot) {
 		s.fail("node %d persisted snapshot %d with data differing from another node's", n.id, snap.Index)
 	}
 	s.snaps[snap.Index] = string(snap.Data)
-	if n.kv == nil && decodeDigest(snap.Data) != s.digests[snap.Index-1] {
+	if n.srv == nil && decodeDigest(snap.Data) != s.digests[snap.Index-1] {
 		s.fail("node %d persisted snapshot %d whose digest does not match the committed entries", n.id, snap.Index)
 	}
 	var kept []raft.Entry
@@ -702,7 +708,7 @@ func (s *Sim) apply(n *node, ents []raft.Entry) {
 			s.digests = append(s.digests, chain(s.lastDigest(), e))
 		}
 		n.applied = e.Index
-		if n.kv == nil {
+		if n.srv == nil {
 			n.digest = chain(n.digest, e)
 		}
 	}
@@ -975,8 +981,8 @@ type envelope struct {
 	seq uint64 // breaks ties so equal delivery times keep send order
 	m   raft.Message
 	// Client traffic instead of m: a request to node, or a reply from it.
-	req  *kv.Request
-	rep  *kv.Reply
+	req  *rsm.Request
+	rep  *rsm.Reply
 	node raft.ID
 }
 

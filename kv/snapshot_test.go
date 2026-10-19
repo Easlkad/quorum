@@ -10,14 +10,15 @@ import (
 	"testing"
 
 	"github.com/Easlkad/quorum/raft"
+	"github.com/Easlkad/quorum/rsm"
 )
 
-// storeOf applies writes at indexes 1, 2, ... to a new store.
-func storeOf(t *testing.T, reqs ...Request) *Store {
+// storeOf applies writes at indexes 1, 2, ... to a new replicated store.
+func storeOf(t *testing.T, reqs ...Request) *rsm.Store {
 	t.Helper()
-	s := NewStore()
+	s := newState()
 	for i, r := range reqs {
-		if _, _, _, err := s.Apply(entry(uint64(i+1), 1, r)); err != nil {
+		if _, _, _, _, err := s.Apply(entry(uint64(i+1), 1, r)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -33,39 +34,42 @@ func TestStoreSnapshotRoundTrip(t *testing.T) {
 			t.Fatal("two snapshots of one store differ")
 		}
 	}
-	b := NewStore()
+	b := newState()
 	if err := b.Restore(raft.Snapshot{Index: a.Applied(), Term: 1, Data: data}); err != nil {
 		t.Fatal(err)
 	}
-	if !maps.Equal(b.Data(), a.Data()) || b.Applied() != 5 || !bytes.Equal(b.Snapshot(), data) {
-		t.Fatalf("restored %v at %d, want %v at 5", b.Data(), b.Applied(), a.Data())
+	if !maps.Equal(kvOf(b).Data(), kvOf(a).Data()) || b.Applied() != 5 || !bytes.Equal(b.Snapshot(), data) {
+		t.Fatalf("restored %v at %d, want %v at 5", kvOf(b).Data(), b.Applied(), kvOf(a).Data())
 	}
 	// The sessions came along: a retried write gets its first result and
 	// changes nothing.
-	_, res, _, err := b.Apply(entry(6, 2, put(1, 2, "a", "z")))
-	if err != nil || res != (Result{Found: true}) || b.Get("a").Value != "z" {
-		t.Fatalf("retry after restore = %v, %v", res, err)
+	_, _, res, _, err := b.Apply(entry(6, 2, put(1, 2, "a", "z")))
+	if err != nil || DecodeResult(res) != (Result{Found: true}) || kvOf(b).Get("a").Value != "z" {
+		t.Fatalf("retry after restore = %v, %v", DecodeResult(res), err)
 	}
-	if _, _, _, err := b.Apply(entry(7, 2, del(3, 2, "b"))); err != nil || b.Get("b").Found {
-		t.Fatalf("retry after restore: %v, b = %v", err, b.Get("b"))
+	if _, _, _, _, err := b.Apply(entry(7, 2, del(3, 2, "b"))); err != nil || kvOf(b).Get("b").Found {
+		t.Fatalf("retry after restore: %v, b = %v", err, kvOf(b).Get("b"))
 	}
 
-	empty := NewStore()
-	if err := empty.Restore(raft.Snapshot{Index: 1, Term: 1, Data: NewStore().Snapshot()}); err != nil || len(empty.Data()) != 0 {
-		t.Fatalf("empty snapshot: %v, %v", err, empty.Data())
+	empty := newState()
+	if err := empty.Restore(raft.Snapshot{Index: 1, Term: 1, Data: newState().Snapshot()}); err != nil || kvOf(empty).Len() != 0 {
+		t.Fatalf("empty snapshot: %v, %v", err, kvOf(empty).Data())
 	}
 }
 
 func TestStoreRestoreRejects(t *testing.T) {
 	good := storeOf(t, put(1, 1, "a", "x"), put(2, 1, "b", "y")).Snapshot()
-	str := func(b []byte, s string) []byte { return appendString(b, s) }
+	str := func(b []byte, s string) []byte { return rsm.AppendString(b, s) }
 	uv := binary.AppendUvarint
+	// noSessions wraps a map's encoding as a snapshot without sessions.
+	noSessions := func(m []byte) []byte { return rsm.AppendBytes(uv(nil, 0), m) }
 	bad := map[string][]byte{
-		"trailing":       append(slices.Clone(good), 0),
-		"keys unordered": uv(str(str(str(str(uv(nil, 2), "b"), "1"), "a"), "2"), 0),
-		"key repeated":   uv(str(str(str(str(uv(nil, 2), "a"), "1"), "a"), "2"), 0),
-		"found flag":     str(uv(uv(uv(uv(uv(nil, 0), 1), 1), 1), 2), ""),
-		"huge count":     uv(nil, 1<<40),
+		"trailing":           append(slices.Clone(good), 0),
+		"keys unordered":     noSessions(str(str(str(str(uv(nil, 2), "b"), "1"), "a"), "2")),
+		"key repeated":       noSessions(str(str(str(str(uv(nil, 2), "a"), "1"), "a"), "2")),
+		"map trailing":       noSessions(append(uv(nil, 0), 0)),
+		"sessions unordered": rsm.AppendBytes(str(uv(uv(str(uv(uv(uv(nil, 2), 2), 1), ""), 1), 1), ""), uv(nil, 0)),
+		"huge count":         uv(nil, 1<<40),
 	}
 	for i := range good {
 		bad[fmt.Sprintf("cut to %d", i)] = good[:i]
@@ -76,8 +80,8 @@ func TestStoreRestoreRejects(t *testing.T) {
 			t.Errorf("%s: Restore accepted %x", name, data)
 		}
 	}
-	if s.Applied() != 1 || s.Get("k").Value != "v" {
-		t.Fatalf("failed restores changed the store: %v at %d", s.Data(), s.Applied())
+	if s.Applied() != 1 || kvOf(s).Get("k").Value != "v" {
+		t.Fatalf("failed restores changed the store: %v at %d", kvOf(s).Data(), s.Applied())
 	}
 }
 
@@ -111,8 +115,8 @@ func TestServerCompacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	s2 := newServer(t, r, 3)
-	if !maps.Equal(s2.Store().Data(), s.Store().Data()) || s2.Store().Applied() != 3 {
-		t.Fatalf("restarted with %v at %d, want %v at 3", s2.Store().Data(), s2.Store().Applied(), s.Store().Data())
+	if !maps.Equal(s2.Store().Data(), s.Store().Data()) || s2.Applied() != 3 {
+		t.Fatalf("restarted with %v at %d, want %v at 3", s2.Store().Data(), s2.Applied(), s.Store().Data())
 	}
 	for r.Status().State != raft.Leader {
 		r.Tick()
@@ -142,7 +146,7 @@ func TestServerSnapshotCoversWrite(t *testing.T) {
 	if !slices.Equal(got, []Reply{{Client: 1, Seq: 1, Status: Retry}}) {
 		t.Fatalf("replies %v, want Retry for client 1", got)
 	}
-	if !maps.Equal(s.Store().Data(), theirs.Data()) || s.Store().Applied() != 2 {
-		t.Fatalf("store %v at %d, want %v at 2", s.Store().Data(), s.Store().Applied(), theirs.Data())
+	if !maps.Equal(s.Store().Data(), kvOf(theirs).Data()) || s.Applied() != 2 {
+		t.Fatalf("store %v at %d, want %v at 2", s.Store().Data(), s.Applied(), kvOf(theirs).Data())
 	}
 }

@@ -1,4 +1,5 @@
-// Command quorum runs one member of a quorum key-value cluster.
+// Command quorum runs one member of a quorum cluster: a key-value store, or
+// with -service ledger a double-entry ledger.
 //
 //	quorum -id 1 -peers 1=http://node1:8080,2=http://node2:8080,3=http://node3:8080 -data /data
 //
@@ -50,11 +51,16 @@ func run() error {
 		heartbeat = flag.Int("heartbeat-tick", 2, "heartbeat interval, in ticks")
 		every     = flag.Uint64("snapshot-every", 64, "applied entries between snapshots")
 		debug     = flag.Bool("debug", false, "log every failed send")
+		service   = flag.String("service", "kv", "state machine to replicate: kv or ledger")
 	)
 	flag.Parse()
 	peers, err := parsePeers(*peersFlag)
 	if err != nil {
 		return err
+	}
+	svc, ok := cluster.Services[*service]
+	if !ok {
+		return fmt.Errorf("unknown service %q", *service)
 	}
 	level := slog.LevelInfo
 	if *debug {
@@ -63,7 +69,7 @@ func run() error {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 
 	n, err := cluster.Start(cluster.Config{
-		ID: raft.ID(*id), Peers: peers, Dir: *dir, Token: os.Getenv("QUORUM_TOKEN"),
+		ID: raft.ID(*id), Peers: peers, Dir: *dir, Service: svc, Token: os.Getenv("QUORUM_TOKEN"),
 		Tick: *tick, ElectionTick: *election, HeartbeatTick: *heartbeat, SnapshotEvery: *every,
 		Logger: logger,
 	})

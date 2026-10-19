@@ -1,7 +1,8 @@
-// Package cluster runs a raft.Node and its kv.Server as a real cluster member:
-// one goroutine owns both and drives them from a ticker, from messages that
-// peers send over HTTP and from client requests, persisting every Ready to
-// storage before its messages leave.
+// Package cluster runs a raft.Node and its rsm.Server as a real cluster
+// member: one goroutine owns both and drives them from a ticker, from
+// messages that peers send over HTTP and from client requests, persisting
+// every Ready to storage before its messages leave. The state machine is a
+// Service's, the key-value store unless the Config names another.
 package cluster
 
 import (
@@ -17,8 +18,29 @@ import (
 	"time"
 
 	"github.com/Easlkad/quorum/kv"
+	"github.com/Easlkad/quorum/ledger"
 	"github.com/Easlkad/quorum/raft"
+	"github.com/Easlkad/quorum/rsm"
 	"github.com/Easlkad/quorum/storage"
+)
+
+// Service is the state machine a cluster replicates.
+type Service struct {
+	Name string
+	// New returns an empty state machine.
+	New func() rsm.Machine
+	// Validate rejects a command that no client may send. The machine
+	// must apply every write it accepts without error.
+	Validate func(read bool, cmd []byte) error
+}
+
+// The services a cluster can run. KV, the key-value store, is served at
+// POST /kv as well as POST /rsm.
+var (
+	KV     = Service{Name: "kv", New: func() rsm.Machine { return kv.NewStore() }, Validate: validateKV}
+	Ledger = Service{Name: "ledger", New: func() rsm.Machine { return ledger.NewStore() }, Validate: ledger.Validate}
+
+	Services = map[string]Service{KV.Name: KV, Ledger.Name: Ledger}
 )
 
 // Config configures a Node. Zero fields take the defaults noted.
@@ -28,6 +50,8 @@ type Config struct {
 	Peers map[raft.ID]string
 	// Dir holds the node's storage.
 	Dir string
+	// Service is the state machine: KV.
+	Service Service
 	// Token, if set, must be presented by every caller of the node's HTTP
 	// API, peers included.
 	Token         string
@@ -57,12 +81,16 @@ func (c *Config) defaults() {
 	if c.Logger == nil {
 		c.Logger = slog.Default()
 	}
+	if c.Service.New == nil {
+		c.Service = KV
+	}
 }
 
-// Limits on what a client may store.
+// Limits on what a client may send: any command, and a key-value pair.
 const (
-	MaxKey   = 64
-	MaxValue = 1024
+	MaxCommand = 16 << 10
+	MaxKey     = 64
+	MaxValue   = 1024
 )
 
 // ErrStopped is returned for requests to a node that has stopped.
@@ -74,7 +102,7 @@ type Node struct {
 	log   *slog.Logger
 	store *storage.Storage
 	raft  *raft.Node
-	kv    *kv.Server
+	srv   *rsm.Server
 	peers map[raft.ID]*peer
 
 	inbox    chan []raft.Message
@@ -84,9 +112,9 @@ type Node struct {
 	err      error // set before done is closed
 
 	// Owned by the loop.
-	waiting map[[2]uint64][]chan kv.Reply
+	waiting map[[2]uint64][]chan rsm.Reply
 	role    raft.Status
-	data    map[string]string // copy of the store's data as of dataAt
+	data    map[string]string // copy of a key-value store's data as of dataAt
 	dataAt  uint64
 
 	status        atomic.Pointer[Status]
@@ -97,8 +125,8 @@ type Node struct {
 }
 
 type request struct {
-	req   kv.Request
-	reply chan kv.Reply
+	req   rsm.Request
+	reply chan rsm.Reply
 }
 
 // Status describes a node for monitoring.
@@ -111,9 +139,11 @@ type Status struct {
 	Commit    uint64  `json:"commit"`
 	Applied   uint64  `json:"applied"`
 	Snapshot  uint64  `json:"snapshot"`
-	Keys      int     `json:"keys"`
-	// Data is this replica's copy of the store when it holds at most
-	// MaxStatusKeys keys: what it has applied, not a linearizable read.
+	Service   string  `json:"service"`
+	// Keys and Data describe a key-value store. Data is this replica's
+	// copy of the store when it holds at most MaxStatusKeys keys: what it
+	// has applied, not a linearizable read.
+	Keys int               `json:"keys"`
 	Data map[string]string `json:"data,omitempty"`
 	// Started is when the node started, in Unix milliseconds.
 	Started int64 `json:"started"`
@@ -149,20 +179,20 @@ func Start(cfg Config) (*Node, error) {
 		Restore:          restore,
 	})
 	if err == nil {
-		var srv *kv.Server
-		if srv, err = kv.NewServer(rn, cfg.SnapshotEvery); err == nil {
+		var srv *rsm.Server
+		if srv, err = rsm.NewServer(rn, cfg.Service.New(), cfg.SnapshotEvery); err == nil {
 			n := &Node{
 				cfg:      cfg,
 				log:      cfg.Logger.With("node", cfg.ID),
 				store:    st,
 				raft:     rn,
-				kv:       srv,
+				srv:      srv,
 				peers:    map[raft.ID]*peer{},
 				inbox:    make(chan []raft.Message, 256),
 				requests: make(chan request, 256),
 				stop:     make(chan struct{}),
 				done:     make(chan struct{}),
-				waiting:  map[[2]uint64][]chan kv.Reply{},
+				waiting:  map[[2]uint64][]chan rsm.Reply{},
 				started:  time.Now(),
 			}
 			for _, id := range ids {
@@ -201,39 +231,51 @@ func (n *Node) Status() Status { return *n.status.Load() }
 // Do submits a client request and waits for the node's answer. If ctx ends
 // first the request may still take effect; the client resends it under the
 // same Seq to find out.
-func (n *Node) Do(ctx context.Context, req kv.Request) (kv.Reply, error) {
-	if err := validate(req); err != nil {
-		return kv.Reply{}, err
+func (n *Node) Do(ctx context.Context, req rsm.Request) (rsm.Reply, error) {
+	if err := n.validate(req); err != nil {
+		return rsm.Reply{}, err
 	}
-	ch := make(chan kv.Reply, 1)
+	ch := make(chan rsm.Reply, 1)
 	select {
 	case n.requests <- request{req: req, reply: ch}:
 	case <-n.done:
-		return kv.Reply{}, ErrStopped
+		return rsm.Reply{}, ErrStopped
 	case <-ctx.Done():
-		return kv.Reply{}, ctx.Err()
+		return rsm.Reply{}, ctx.Err()
 	}
 	select {
 	case rep := <-ch:
 		return rep, nil
 	case <-n.done:
-		return kv.Reply{}, ErrStopped
+		return rsm.Reply{}, ErrStopped
 	case <-ctx.Done():
-		return kv.Reply{}, ctx.Err()
+		return rsm.Reply{}, ctx.Err()
 	}
 }
 
-func validate(req kv.Request) error {
+// validate rejects a request that must not reach the state machine.
+func (n *Node) validate(req rsm.Request) error {
 	switch {
 	case req.Client == 0 || req.Seq == 0:
 		return errors.New("cluster: client and seq must be positive")
-	case req.Op.Kind != kv.Get && req.Op.Kind != kv.Put && req.Op.Kind != kv.Delete:
-		return fmt.Errorf("cluster: unknown operation %d", req.Op.Kind)
-	case req.Op.Key == "" || len(req.Op.Key) > MaxKey:
+	case len(req.Cmd) > MaxCommand:
+		return fmt.Errorf("cluster: command longer than %d bytes", MaxCommand)
+	}
+	return n.cfg.Service.Validate(req.Read, req.Cmd)
+}
+
+func validateKV(read bool, cmd []byte) error {
+	op, err := kv.DecodeOp(cmd)
+	switch {
+	case err != nil:
+		return fmt.Errorf("cluster: %w", err)
+	case read != (op.Kind == kv.Get):
+		return fmt.Errorf("cluster: %s sent as a read=%t", op.Kind, read)
+	case op.Key == "" || len(op.Key) > MaxKey:
 		return fmt.Errorf("cluster: key must be 1 to %d bytes", MaxKey)
-	case len(req.Op.Value) > MaxValue:
+	case len(op.Value) > MaxValue:
 		return fmt.Errorf("cluster: value longer than %d bytes", MaxValue)
-	case req.Op.Kind != kv.Put && req.Op.Value != "":
+	case op.Kind != kv.Put && op.Value != "":
 		return errors.New("cluster: only put takes a value")
 	}
 	return nil
@@ -271,7 +313,7 @@ func (n *Node) run() {
 		case r := <-n.requests:
 			key := [2]uint64{r.req.Client, r.req.Seq}
 			n.waiting[key] = append(n.waiting[key], r.reply)
-			n.kv.Handle(r.req)
+			n.srv.Handle(r.req)
 		}
 		if err := n.process(); err != nil {
 			n.err = err
@@ -300,18 +342,18 @@ func (n *Node) process() error {
 				n.peers[m.To].send(m)
 			}
 		}
-		if err := n.kv.Apply(rd); err != nil {
+		if err := n.srv.Apply(rd); err != nil {
 			return err
 		}
-		n.answer(n.kv.Replies())
+		n.answer(n.srv.Replies())
 	}
 	// Requests answered NotLeader at once are in Replies too.
-	n.answer(n.kv.Replies())
+	n.answer(n.srv.Replies())
 	n.publish()
 	return nil
 }
 
-func (n *Node) answer(reps []kv.Reply) {
+func (n *Node) answer(reps []rsm.Reply) {
 	for _, rep := range reps {
 		key := [2]uint64{rep.Client, rep.Seq}
 		for _, w := range n.waiting[key] {
@@ -327,29 +369,36 @@ func (n *Node) publish() {
 		n.log.Info("role", "state", st.State, "term", st.Term, "lead", st.Lead)
 		n.role = st
 	}
-	store := n.kv.Store()
-	if n.data == nil || store.Applied() != n.dataAt {
-		// Published statuses share the map, so it is replaced, never
-		// modified.
-		n.data, n.dataAt = map[string]string{}, store.Applied()
-		if store.Len() <= MaxStatusKeys {
-			n.data = store.Data()
+	applied := n.srv.Store().Applied()
+	keys := 0
+	if store, ok := n.srv.Store().Machine().(*kv.Store); ok {
+		keys = store.Len()
+		if n.data == nil || applied != n.dataAt {
+			// Published statuses share the map, so it is replaced, never
+			// modified.
+			n.data, n.dataAt = map[string]string{}, applied
+			if keys <= MaxStatusKeys {
+				n.data = store.Data()
+			}
 		}
 	}
 	n.status.Store(&Status{
 		ID: st.ID, State: st.State.String(), Term: st.Term, Lead: st.Lead,
-		LastIndex: st.LastIndex, Commit: st.Commit, Applied: store.Applied(),
-		Snapshot: st.Snapshot, Keys: store.Len(), Data: n.data, Started: n.started.UnixMilli(),
+		LastIndex: st.LastIndex, Commit: st.Commit, Applied: applied, Snapshot: st.Snapshot,
+		Service: n.cfg.Service.Name, Keys: keys, Data: n.data, Started: n.started.UnixMilli(),
 	})
 }
 
-// Handler serves the node's HTTP API: POST /raft for peers, POST /kv for
-// clients, GET /status for monitoring and POST /admin/isolate to cut the
-// node off from its peers for a while.
+// Handler serves the node's HTTP API: POST /raft for peers, POST /rsm (and
+// for the key-value store POST /kv) for clients, GET /status for monitoring
+// and POST /admin/isolate to cut the node off from its peers for a while.
 func (n *Node) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /raft", n.handleRaft)
-	mux.HandleFunc("POST /kv", n.handleKV)
+	mux.HandleFunc("POST /rsm", n.handleRSM)
+	if n.cfg.Service.Name == KV.Name {
+		mux.HandleFunc("POST /kv", n.handleKV)
+	}
 	mux.HandleFunc("GET /status", n.handleStatus)
 	mux.HandleFunc("POST /admin/isolate", n.handleIsolate)
 	return requireToken(n.cfg.Token, mux)

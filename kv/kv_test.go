@@ -6,32 +6,42 @@ import (
 	"testing"
 
 	"github.com/Easlkad/quorum/raft"
+	"github.com/Easlkad/quorum/rsm"
 )
 
 func TestCommandRoundTrip(t *testing.T) {
-	for _, r := range []Request{
-		{Client: 1, Seq: 1, Op: Op{Kind: Put, Key: "k", Value: "v"}},
-		{Client: 1 << 60, Seq: 300, Op: Op{Kind: Delete, Key: "a longer key"}},
-		{Client: 7, Seq: 2, Op: Op{Kind: Put, Key: "", Value: ""}},
+	for _, op := range []Op{
+		{Kind: Put, Key: "k", Value: "v"},
+		{Kind: Delete, Key: "a longer key"},
+		{Kind: Get, Key: "k"},
+		{Kind: Put, Key: "", Value: ""},
 	} {
-		got, err := decode(encode(r))
-		if err != nil || got != r {
-			t.Errorf("decode(encode(%v)) = %v, %v", r, got, err)
+		got, err := DecodeOp(EncodeOp(op))
+		if err != nil || got != op {
+			t.Errorf("DecodeOp(EncodeOp(%v)) = %v, %v", op, got, err)
 		}
 	}
-	good := encode(Request{Client: 1, Seq: 1, Op: Op{Kind: Put, Key: "key", Value: "value"}})
+	good := EncodeOp(Op{Kind: Put, Key: "key", Value: "value"})
 	for i := range good {
-		if _, err := decode(good[:i]); err == nil {
+		if _, err := DecodeOp(good[:i]); err == nil {
 			t.Errorf("decoded a command cut to %d of %d bytes", i, len(good))
 		}
 	}
-	if _, err := decode(append(good, 0)); err == nil {
+	if _, err := DecodeOp(append(good, 0)); err == nil {
 		t.Error("decoded a command with trailing bytes")
+	}
+	if _, err := DecodeOp(EncodeOp(Op{Kind: 9, Key: "k"})); err == nil {
+		t.Error("decoded an unknown kind")
+	}
+	for _, r := range []Result{{}, {Found: true}, {Found: true, Value: "v"}} {
+		if got := DecodeResult(EncodeResult(r)); got != r {
+			t.Errorf("DecodeResult(EncodeResult(%v)) = %v", r, got)
+		}
 	}
 }
 
 func entry(index, term uint64, r Request) raft.Entry {
-	return raft.Entry{Index: index, Term: term, Data: encode(r)}
+	return raft.Entry{Index: index, Term: term, Data: rsm.EncodeEntry(r.Command())}
 }
 
 func put(client, seq uint64, k, v string) Request {
@@ -42,8 +52,14 @@ func del(client, seq uint64, k string) Request {
 	return Request{Client: client, Seq: seq, Op: Op{Kind: Delete, Key: k}}
 }
 
+// newState returns an empty replicated key-value store.
+func newState() *rsm.Store { return rsm.NewStore(NewStore()) }
+
+// kvOf returns the map inside a replicated store.
+func kvOf(s *rsm.Store) *Store { return s.Machine().(*Store) }
+
 func TestStoreAppliesOnce(t *testing.T) {
-	s := NewStore()
+	s := newState()
 	steps := []struct {
 		e    raft.Entry
 		want Result
@@ -57,12 +73,12 @@ func TestStoreAppliesOnce(t *testing.T) {
 		{entry(7, 2, del(1, 2, "a")), Result{Found: true}},
 	}
 	for _, st := range steps {
-		_, res, ok, err := s.Apply(st.e)
-		if err != nil || res != st.want || ok != (len(st.e.Data) > 0) {
+		_, _, b, ok, err := s.Apply(st.e)
+		if res := DecodeResult(b); err != nil || res != st.want || ok != (len(st.e.Data) > 0) {
 			t.Fatalf("Apply(%d) = %v, %t, %v; want %v", st.e.Index, res, ok, err, st.want)
 		}
 	}
-	if got := s.Get("a"); got.Found {
+	if got := kvOf(s).Get("a"); got.Found {
 		t.Fatalf("a = %v after delete; replayed writes took effect", got)
 	}
 	if s.Applied() != 7 {
@@ -76,7 +92,7 @@ func TestStoreRejects(t *testing.T) {
 		"garbage": {Index: 1, Term: 1, Data: []byte{0xff}},
 		"get":     entry(1, 1, Request{Client: 1, Seq: 1, Op: Op{Kind: Get, Key: "a"}}),
 	} {
-		if _, _, _, err := NewStore().Apply(e); err == nil {
+		if _, _, _, _, err := newState().Apply(e); err == nil {
 			t.Errorf("%s: Apply accepted %v", name, e)
 		}
 	}

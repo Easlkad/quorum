@@ -13,6 +13,7 @@ import (
 
 	"github.com/Easlkad/quorum/kv"
 	"github.com/Easlkad/quorum/raft"
+	"github.com/Easlkad/quorum/rsm"
 )
 
 const (
@@ -181,24 +182,68 @@ func (n *Node) handleKV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := kv.Request{Client: in.Client, Seq: in.Seq, Op: kv.Op{Kind: kind, Key: in.Key, Value: in.Value}}
-	if err := validate(req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	rep, ok := n.serve(w, r, req.Command())
+	if !ok {
 		return
+	}
+	res := kv.DecodeResult(rep.Result)
+	writeJSON(w, KVReply{Status: rep.Status, Leader: rep.Leader, Value: res.Value, Found: res.Found})
+}
+
+// RSMRequest is the JSON body of POST /rsm: a command of the node's service,
+// base64 in JSON, numbered as rsm.Request describes.
+type RSMRequest struct {
+	Client uint64 `json:"client"`
+	Seq    uint64 `json:"seq"`
+	Read   bool   `json:"read,omitempty"`
+	Cmd    []byte `json:"cmd"`
+}
+
+// RSMReply answers an RSMRequest. Status is as in KVReply; with "ok",
+// Result is the command's result.
+type RSMReply struct {
+	Status string  `json:"status"`
+	Leader raft.ID `json:"leader,omitempty"`
+	Result []byte  `json:"result,omitempty"`
+}
+
+func (n *Node) handleRSM(w http.ResponseWriter, r *http.Request) {
+	var in RSMRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*MaxCommand)).Decode(&in); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	rep, ok := n.serve(w, r, rsm.Request{Client: in.Client, Seq: in.Seq, Read: in.Read, Cmd: in.Cmd})
+	if ok {
+		writeJSON(w, RSMReply(rep))
+	}
+}
+
+// served is a reply as the HTTP API reports it.
+type served struct {
+	Status string
+	Leader raft.ID
+	Result []byte
+}
+
+// serve runs a client request, answering the errors it ends in itself; ok
+// means the caller is to write the reply.
+func (n *Node) serve(w http.ResponseWriter, r *http.Request, req rsm.Request) (rep served, ok bool) {
+	if err := n.validate(req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return served{}, false
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 	defer cancel()
-	rep, err := n.Do(ctx, req)
-	var out KVReply
+	out, err := n.Do(ctx, req)
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		out.Status = statusTimeout
+		return served{Status: statusTimeout}, true
 	case err != nil:
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		return
-	default:
-		out = KVReply{Status: rep.Status.String(), Leader: rep.Leader, Value: rep.Result.Value, Found: rep.Result.Found}
+		return served{}, false
 	}
-	writeJSON(w, out)
+	return served{Status: out.Status.String(), Leader: out.Leader, Result: out.Result}, true
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

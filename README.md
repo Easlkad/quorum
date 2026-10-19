@@ -9,7 +9,8 @@ log, log compaction with snapshots and InstallSnapshot, and a key-value
 store with exactly-once writes and linearizable reads, checked for
 linearizability under faults. Nodes run as real processes that talk over
 HTTP and keep their state in a write-ahead log on disk, and a demo page
-lets visitors kill the leader and watch the cluster recover.
+lets visitors kill the leader and watch the cluster recover. The same
+cluster also replicates a double-entry ledger, the one behind settle.
 
 ## Layout
 
@@ -22,10 +23,18 @@ lets visitors kill the leader and watch the cluster recover.
   entries to apply and the confirmed reads. A restarted node is rebuilt from
   its persisted snapshot, term, vote and log. No goroutines, clocks or sockets, so the same
   code runs in the simulator and behind a real transport.
-- `kv/` — the key-value store on top: a `Store` state machine (`GET`, `PUT`,
-  `DELETE`) and a `Server` that turns client requests into proposals and
-  reads, and settles them as the node's `Ready` comes back. It snapshots the
-  store every N applied entries.
+- `rsm/` — replication for any deterministic state machine that speaks
+  bytes: a `Server` turns client requests into proposals and ReadIndex reads
+  and settles them as the node's `Ready` comes back, a `Store` keeps per
+  client the result of its latest write so retries take effect once, and the
+  state is snapshotted every N applied entries.
+- `kv/` — the key-value store (`GET`, `PUT`, `DELETE`), one such machine.
+- `ledger/` — a double-entry ledger, another: accounts with optional
+  no-overdraft limits, one-step and pending transfers that are later posted
+  or voided, atomic batches, idempotency by client-chosen IDs, and a check
+  of its invariants (debits equal credits, no limit broken, pending amounts
+  match open transfers). Its simulation tests run chaos against it with the
+  same linearizability checker, using the ledger itself as the model.
 - `storage/` — durable state on disk: an append-only write-ahead log of
   checksummed records (term and vote, log entries) synced once per `Ready`,
   and the latest snapshot in a file of its own, replaced atomically (temporary
@@ -34,7 +43,8 @@ lets visitors kill the leader and watch the cluster recover.
   interrupted between the two renames, and refuses anything else that is
   damaged.
 - `cluster/` — a real cluster member: one goroutine owns the `Node` and its
-  key-value server and drives them from a ticker, from peers' messages and
+  `rsm.Server` (the key-value store, or with `-service ledger` the ledger,
+  behind `POST /rsm`) and drives them from a ticker, from peers' messages and
   from client requests, persisting each `Ready` before its messages leave.
   Peers exchange one-way messages, batched and gob-encoded, over HTTP with a
   shared token; a slow or dead peer never blocks the loop, its messages are

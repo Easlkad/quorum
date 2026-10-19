@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"slices"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/Easlkad/quorum/kv"
 	"github.com/Easlkad/quorum/raft"
+	"github.com/Easlkad/quorum/rsm"
 )
 
 // Client talks to a cluster over HTTP. It keeps one session: operations are
@@ -51,30 +54,42 @@ func (c *Client) Leader() raft.ID {
 	return c.leader
 }
 
-// Do runs op against the cluster, trying nodes until one serves it or ctx
-// ends. If ctx ends, a write may or may not have taken effect.
+// Do runs a key-value operation, as Call does.
 func (c *Client) Do(ctx context.Context, op kv.Op) (kv.Result, error) {
+	res, err := c.Call(ctx, op.Kind == kv.Get, kv.EncodeOp(op))
+	return kv.DecodeResult(res), err
+}
+
+// ErrRejected is returned for a command the cluster's service refuses.
+var ErrRejected = errors.New("cluster: command rejected")
+
+// Call runs a command of the cluster's service, trying nodes until one
+// serves it or ctx ends, and returns its result. If ctx ends, a write may or
+// may not have taken effect.
+func (c *Client) Call(ctx context.Context, read bool, cmd []byte) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.seq++
-	req := KVRequest{Client: c.id, Seq: c.seq, Op: op.Kind.String(), Key: op.Key, Value: op.Value}
+	req := RSMRequest{Client: c.id, Seq: c.seq, Read: read, Cmd: cmd}
 	target := c.leader
 	for {
 		rep, err := c.call(ctx, target, req)
 		if ctx.Err() != nil {
-			return kv.Result{}, ctx.Err()
+			return nil, ctx.Err()
 		}
 		var pause time.Duration
 		switch {
+		case errors.Is(err, ErrRejected):
+			return nil, err
 		case err != nil:
 			// Down, unreachable or refusing: try the next node.
 			target, pause = c.next(target), 50*time.Millisecond
-		case rep.Status == kv.OK.String():
+		case rep.Status == rsm.OK.String():
 			c.leader = target
-			return kv.Result{Value: rep.Value, Found: rep.Found}, nil
-		case rep.Status == kv.NotLeader.String() && rep.Leader != raft.None && rep.Leader != target:
+			return rep.Result, nil
+		case rep.Status == rsm.NotLeader.String() && rep.Leader != raft.None && rep.Leader != target:
 			target = rep.Leader
-		case rep.Status == kv.Retry.String():
+		case rep.Status == rsm.Retry.String():
 		default:
 			// No leader known, or the request did not settle: an election
 			// may be under way.
@@ -84,7 +99,7 @@ func (c *Client) Do(ctx context.Context, op kv.Op) (kv.Result, error) {
 			select {
 			case <-time.After(pause):
 			case <-ctx.Done():
-				return kv.Result{}, ctx.Err()
+				return nil, ctx.Err()
 			}
 		}
 	}
@@ -95,10 +110,10 @@ func (c *Client) next(id raft.ID) raft.ID {
 	return c.ids[(i+1)%len(c.ids)]
 }
 
-func (c *Client) call(ctx context.Context, id raft.ID, in KVRequest) (KVReply, error) {
+func (c *Client) call(ctx context.Context, id raft.ID, in RSMRequest) (RSMReply, error) {
 	body, _ := json.Marshal(in)
-	var out KVReply
-	err := c.request(ctx, id, http.MethodPost, "/kv", bytes.NewReader(body), &out)
+	var out RSMReply
+	err := c.request(ctx, id, http.MethodPost, "/rsm", bytes.NewReader(body), &out)
 	return out, err
 }
 
@@ -148,6 +163,9 @@ func (c *Client) request(ctx context.Context, id raft.ID, method, path string, b
 	switch {
 	case out == nil && resp.StatusCode == http.StatusNoContent:
 		return nil
+	case resp.StatusCode == http.StatusBadRequest:
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("%w: %s", ErrRejected, bytes.TrimSpace(msg))
 	case out == nil || resp.StatusCode != http.StatusOK:
 		return fmt.Errorf("cluster: node %d: %s", id, resp.Status)
 	}
