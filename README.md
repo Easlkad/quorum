@@ -63,7 +63,7 @@ cluster also replicates a double-entry ledger, the one behind settle.
   write six fixed keys, and kill or cut off a node; those two buttons are
   shared by everyone and rest 30 s after each use. `scripts/dev.sh` runs it
   all locally on http://localhost:8086.
-- `internal/sim/` — a simulated cluster: a seeded random source drives election
+- `sim/` — a simulated cluster: a seeded random source drives election
   timeouts, message delays (with a tail of very slow messages), drops,
   duplicates and tick phases; tests inject crashes, restarts and partitions.
   Optional key-value clients send requests over the same network and record
@@ -83,7 +83,7 @@ cluster also replicates a double-entry ledger, the one behind settle.
     snapshot taken at an index holds the same data (without clients: a digest
     of exactly the committed entries up to it); entries a snapshot drops past
     its index were never applied.
-- `internal/lincheck/` — a linearizability checker (Wing & Gong search with
+- `lincheck/` — a linearizability checker (Wing & Gong search with
   Lowe's memoization, as in Porcupine), checking a key-value history one key
   at a time. It is tested against a brute-force search over 20,000 random
   small histories.

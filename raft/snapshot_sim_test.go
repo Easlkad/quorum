@@ -3,9 +3,9 @@ package raft_test
 import (
 	"testing"
 
-	"github.com/Easlkad/quorum/internal/sim"
-	"github.com/Easlkad/quorum/internal/simtest"
 	"github.com/Easlkad/quorum/raft"
+	"github.com/Easlkad/quorum/sim"
+	"github.com/Easlkad/quorum/simtest"
 )
 
 // A follower that was down while the leader compacted past its log can only

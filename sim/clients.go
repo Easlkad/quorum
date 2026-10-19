@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"math/rand/v2"
 
-	"github.com/Easlkad/quorum/internal/lincheck"
 	"github.com/Easlkad/quorum/kv"
+	"github.com/Easlkad/quorum/lincheck"
 	"github.com/Easlkad/quorum/raft"
 	"github.com/Easlkad/quorum/rsm"
 )

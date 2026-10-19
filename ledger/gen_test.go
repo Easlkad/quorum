@@ -5,9 +5,9 @@ import (
 	"math/rand/v2"
 	"strings"
 
-	"github.com/Easlkad/quorum/internal/sim"
 	"github.com/Easlkad/quorum/ledger"
 	"github.com/Easlkad/quorum/rsm"
+	"github.com/Easlkad/quorum/sim"
 )
 
 // genAccounts are the accounts generated operations use: an unlimited

@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Easlkad/quorum/internal/lincheck"
 	"github.com/Easlkad/quorum/kv"
 	"github.com/Easlkad/quorum/ledger"
+	"github.com/Easlkad/quorum/lincheck"
 	"github.com/Easlkad/quorum/raft"
 )
 

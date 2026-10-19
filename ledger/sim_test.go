@@ -5,10 +5,10 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	"github.com/Easlkad/quorum/internal/lincheck"
-	"github.com/Easlkad/quorum/internal/sim"
-	"github.com/Easlkad/quorum/internal/simtest"
 	"github.com/Easlkad/quorum/ledger"
+	"github.com/Easlkad/quorum/lincheck"
+	"github.com/Easlkad/quorum/sim"
+	"github.com/Easlkad/quorum/simtest"
 )
 
 // model is the ledger's sequential specification: the ledger itself, its

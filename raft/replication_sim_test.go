@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Easlkad/quorum/internal/sim"
-	"github.com/Easlkad/quorum/internal/simtest"
 	"github.com/Easlkad/quorum/raft"
+	"github.com/Easlkad/quorum/sim"
+	"github.com/Easlkad/quorum/simtest"
 )
 
 // waitConverged runs until every node runs, holds the same log and has

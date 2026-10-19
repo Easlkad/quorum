@@ -5,9 +5,9 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	"github.com/Easlkad/quorum/internal/lincheck"
-	"github.com/Easlkad/quorum/internal/sim"
-	"github.com/Easlkad/quorum/internal/simtest"
+	"github.com/Easlkad/quorum/lincheck"
+	"github.com/Easlkad/quorum/sim"
+	"github.com/Easlkad/quorum/simtest"
 )
 
 // The simulator persists every Ready to real storage as well as to its own

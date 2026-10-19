@@ -5,10 +5,10 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	"github.com/Easlkad/quorum/internal/lincheck"
-	"github.com/Easlkad/quorum/internal/sim"
-	"github.com/Easlkad/quorum/internal/simtest"
+	"github.com/Easlkad/quorum/lincheck"
 	"github.com/Easlkad/quorum/raft"
+	"github.com/Easlkad/quorum/sim"
+	"github.com/Easlkad/quorum/simtest"
 )
 
 func sizes() []int { return []int{3, 5} }

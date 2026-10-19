@@ -6,9 +6,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/Easlkad/quorum/internal/sim"
-	"github.com/Easlkad/quorum/internal/simtest"
 	"github.com/Easlkad/quorum/raft"
+	"github.com/Easlkad/quorum/sim"
+	"github.com/Easlkad/quorum/simtest"
 )
 
 func term(s *sim.Sim, id raft.ID) uint64 {

@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/Easlkad/quorum/internal/sim"
 	"github.com/Easlkad/quorum/raft"
+	"github.com/Easlkad/quorum/sim"
 )
 
 // Seeds returns the seeds a scenario runs with: QUORUM_SEED replays a single
